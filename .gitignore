@@ -1,0 +1,9 @@
+.worktrees/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Generated MLX experiment outputs.
+week-02/results/raw/
+
