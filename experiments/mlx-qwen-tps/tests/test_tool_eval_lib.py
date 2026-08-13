@@ -843,6 +843,20 @@ class ParentPayloadTests(unittest.TestCase):
         corrupted["cases"][0]["final_output"] = "not allowed"
         with self.assertRaisesRegex(ValueError, "final attempt"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        tool_index = next(index for index, result in enumerate(raw["cases"]) if result["raw_call"] is not None)
+        for output in (
+            "ordinary text",
+            "<tool_call><function=x></function></tool_call> trailing",
+            "<tool_call><function=x></function></tool_call><tool_call><function=y></function></tool_call>",
+        ):
+            corrupted = json.loads(json.dumps(raw))
+            corrupted["cases"][tool_index]["raw_output"] = output
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "exact tool-call envelope"):
+                validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["cases"][tool_index]["raw_call"] = None
+        with self.assertRaisesRegex(ValueError, "exact tool-call envelope requires raw_call"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][0]["attempts"] = [
             self.attempt("raw", corrupted["cases"][0]["raw_output"]),

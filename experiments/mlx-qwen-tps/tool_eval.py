@@ -28,6 +28,7 @@ from benchlib import validate_revision, write_json_exclusive
 from tool_eval_lib import (
     load_cases,
     parse_tool_eval_payload,
+    extract_tool_envelope,
     score_instruction,
     score_structured,
     score_tool,
@@ -210,6 +211,23 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
                 or not isinstance(call.get("arguments"), dict)
             ):
                 raise ValueError(f"case {case_id} {name} must be a parsed call object or null")
+        for call_name, output_name in (("raw_call", "raw_output"), ("guarded_call", "guarded_output")):
+            call = result[call_name]
+            output = result[output_name]
+            if call is not None:
+                try:
+                    extract_tool_envelope(output)
+                except ValueError as error:
+                    raise ValueError(f"case {case_id} {call_name} requires one exact tool-call envelope") from error
+            elif "<tool_call" in output:
+                try:
+                    extract_tool_envelope(output)
+                except ValueError:
+                    # Malformed markup remains reproducibly scored as the
+                    # worker's explicit tool_envelope validation failure.
+                    pass
+                else:
+                    raise ValueError(f"case {case_id} exact tool-call envelope requires {call_name}")
         for score_name in ("raw_score", "guarded_score"):
             score = result.get(score_name)
             if not isinstance(score, dict) or type(score.get("strict_pass")) is not bool:
