@@ -125,3 +125,9 @@ Weekly rhythm:
 - Kubernetes + KServe/Seldon for real production serving
 - RLHF/DPO fine-tuning
 - CUDA/Triton kernel writing
+
+## Side experiments
+
+- [MLX Qwen throughput on Apple Silicon](experiments/mlx-qwen-tps/README.md) — measure prompt and generation throughput safely on an 18 GB M3 Pro before attempting fine-tuning
+
+This lab is separate from the H100 sequence. It does not replace the MNIST training work planned for Week 2.

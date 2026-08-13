@@ -1,0 +1,12 @@
+.worktrees/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Generated Week 2 experiment outputs.
+week-02/results/raw/
+
+# Local MLX experiment state. Auditable MLX result JSON is tracked.
+experiments/mlx-qwen-tps/.benchmark.lock
+experiments/mlx-qwen-tps/.cache/
