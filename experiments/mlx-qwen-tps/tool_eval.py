@@ -216,12 +216,32 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
             output = result[output_name]
             if call is not None:
                 try:
-                    extract_tool_envelope(output)
+                    inner = extract_tool_envelope(output)
                 except ValueError as error:
                     raise ValueError(f"case {case_id} {call_name} requires one exact tool-call envelope") from error
+                from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
+                try:
+                    parsed = parse_tool_call(inner, case["tools"])
+                except ValueError as error:
+                    raise ValueError(f"case {case_id} {call_name} native parser failed") from error
+                if not _typed_json_equal(parsed, call):
+                    raise ValueError(f"case {case_id} {call_name} does not match native parser output")
             # A null call with markup is allowed here: the native inner parser
             # can reject an otherwise exact outer envelope.  The deterministic
             # score reconstruction below then requires tool_envelope failure.
+            elif "<tool_call" in output:
+                try:
+                    inner = extract_tool_envelope(output)
+                except ValueError:
+                    pass
+                else:
+                    from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
+                    try:
+                        parse_tool_call(inner, case["tools"])
+                    except ValueError:
+                        pass
+                    else:
+                        raise ValueError(f"case {case_id} {call_name} is missing native parser output")
         for score_name in ("raw_score", "guarded_score"):
             score = result.get(score_name)
             if not isinstance(score, dict) or type(score.get("strict_pass")) is not bool:

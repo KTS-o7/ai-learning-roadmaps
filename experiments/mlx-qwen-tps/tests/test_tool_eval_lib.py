@@ -30,6 +30,7 @@ from tool_eval_lib import (  # noqa: E402
 )
 from tool_eval_worker import (  # noqa: E402
     canonicalize_fillers,
+    _generate_attempt,
     parse_native_tool_call,
     render_case_prompt,
     run_case_state_machine,
@@ -407,6 +408,39 @@ class HelperTests(unittest.TestCase):
 
 
 class WorkerPureContractTests(unittest.TestCase):
+    def test_generation_uses_pretokenized_prompt_and_synchronizes_before_stop(self):
+        class Clock:
+            now = 0.0
+            def __call__(self): return self.now
+            def step(self, amount): self.now += amount
+        class Tokenizer:
+            def encode(self, prompt, **kwargs):
+                del prompt, kwargs
+                clock.step(2.0)
+                return [7, 8, 9]
+        class Mx:
+            def __init__(self): self.events = []
+            def get_active_memory(self): return 1
+            def get_cache_memory(self): return 2
+            def reset_peak_memory(self): pass
+            def get_peak_memory(self): return 3
+            def synchronize(self): self.events.append("sync"); clock.step(4.0)
+        class Response:
+            text = "x"; prompt_tokens = 3; generation_tokens = 1
+            prompt_tps = 3.0; generation_tps = 1.0; finish_reason = "stop"
+        clock, mx = Clock(), Mx()
+        received = []
+        def stream(model, tokenizer, *, prompt, max_tokens, sampler):
+            del model, tokenizer, max_tokens, sampler
+            received.append(prompt)
+            clock.step(5.0)
+            yield Response()
+        result = _generate_attempt(None, Tokenizer(), mx, "text", 8, "raw", stream_fn=stream, clock=clock)
+        self.assertEqual(received, [[7, 8, 9]])
+        self.assertEqual(mx.events, ["sync"])
+        self.assertEqual(result["prompt_tokens"], 3)
+        self.assertEqual(result["total_tokens"], 4)
+        self.assertEqual(result["inference_seconds"], 9.0)
     class FakeTokenizer:
         def __init__(self):
             self.parser_inputs: list[tuple[str, list[dict]]] = []
@@ -634,6 +668,14 @@ class WorkerPureContractTests(unittest.TestCase):
 
 class ParentPayloadTests(unittest.TestCase):
     @staticmethod
+    def tool_envelope(call):
+        parameters = "".join(
+            f"<parameter={name}>{str(value).lower() if isinstance(value, bool) else value}</parameter>"
+            for name, value in call["arguments"].items()
+        )
+        return f"<tool_call><function={call['name']}>{parameters}</function></tool_call>"
+
+    @staticmethod
     def attempt(phase="raw", output="ok"):
         return {
             "phase": phase, "output": output, "template_seconds": 0.1,
@@ -663,7 +705,7 @@ class ParentPayloadTests(unittest.TestCase):
             attempts = [cls.attempt("raw", output)]
             final_output = None
         elif case["must_call"]:
-            output = "<tool_call><function=get_weather></function></tool_call>"
+            output = cls.tool_envelope(case["expected_call"])
             call = case["expected_call"]
             final_output = "The weather is clear."
             score = score_tool(case, call, final_output)
@@ -698,7 +740,7 @@ class ParentPayloadTests(unittest.TestCase):
             final_output = None
             attempts = [cls.attempt("raw", raw_output), cls.attempt("retry", guarded_output)]
         else:
-            guarded_output = "<tool_call><function=get_weather></function></tool_call>"
+            guarded_output = cls.tool_envelope(case["expected_call"])
             raw_call = None
             guarded_call = case["expected_call"]
             final_output = "The weather is clear."
@@ -804,7 +846,7 @@ class ParentPayloadTests(unittest.TestCase):
         wrong_call = {"name": other_tool["name"], "arguments": {}}
         wrong_result = self.result(wrong_after_retry_tool)
         wrong_raw_output = "not a tool call"
-        wrong_guarded_output = "<tool_call><function=wrong></function></tool_call>"
+        wrong_guarded_output = self.tool_envelope(wrong_call)
         wrong_result.update({
             "raw_output": wrong_raw_output, "raw_call": None,
             "guarded_output": wrong_guarded_output, "guarded_call": wrong_call,
@@ -836,7 +878,7 @@ class ParentPayloadTests(unittest.TestCase):
                 validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][0]["raw_score"] = {"strict_pass": True}
-        with self.assertRaisesRegex(ValueError, "retry|raw_score"):
+        with self.assertRaisesRegex(ValueError, "missing native parser output|retry|raw_score"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][0]["attempts"].append(self.attempt("final", "not allowed"))
@@ -856,7 +898,7 @@ class ParentPayloadTests(unittest.TestCase):
                 validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][tool_index]["raw_call"] = None
-        with self.assertRaisesRegex(ValueError, "retry|raw_score"):
+        with self.assertRaisesRegex(ValueError, "missing native parser output|retry|raw_score"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
 
     def test_exact_unparsed_tool_envelope_is_reproducible_parser_failure_evidence(self):

@@ -264,29 +264,30 @@ def _finite_number(value: Any) -> float | int | None:
     return None
 
 
-def _generate_attempt(model: Any, tokenizer: Any, mx: Any, prompt: str, max_tokens: int, phase: str) -> dict[str, Any]:
+def _generate_attempt(model: Any, tokenizer: Any, mx: Any, prompt: str, max_tokens: int, phase: str, *, stream_fn: Any = None, clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """Generate greedily once and retain generation and MLX telemetry."""
-    from mlx_lm import stream_generate
+    if stream_fn is None:
+        from mlx_lm import stream_generate as stream_fn
 
-    template_started = time.monotonic()
+    template_started = clock()
     # Prompt rendering and tokenisation are separated at the call site. This
     # timing remains useful for retry/final native templates.
     token_ids = _token_ids(tokenizer, prompt)
-    tokenise_seconds = time.monotonic() - template_started
+    tokenise_seconds = clock() - template_started
     before_active = int(mx.get_active_memory())
     before_cache = int(mx.get_cache_memory())
     mx.reset_peak_memory()
-    started = time.monotonic()
+    started = clock()
     first_at: float | None = None
     output_parts: list[str] = []
     last: Any = None
-    for response in stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=None):
+    for response in stream_fn(model, tokenizer, prompt=token_ids, max_tokens=max_tokens, sampler=None):
         if first_at is None:
-            first_at = time.monotonic()
+            first_at = clock()
         output_parts.append(response.text)
         last = response
-    finished = time.monotonic()
     mx.synchronize()
+    finished = clock()
     after_active = int(mx.get_active_memory())
     after_cache = int(mx.get_cache_memory())
     peak = int(mx.get_peak_memory())
