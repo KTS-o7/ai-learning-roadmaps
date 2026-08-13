@@ -473,7 +473,7 @@ class SupervisorTests(unittest.TestCase):
     def test_optional_telemetry_captures_process_maxima_and_host_boundaries(self):
         process_samples = iter(("10 20 1.5", "30 40 2.5", "20 35 2.0"))
 
-        def telemetry_output(command):
+        def telemetry_output(command, *, timeout=None):
             if command == ["vm_stat"]:
                 return VM_STAT_OUTPUT
             if command == ["pmset", "-g", "therm"]:
@@ -507,7 +507,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(telemetry["telemetry_errors"], [])
 
     def test_optional_telemetry_records_failures_without_changing_safety_monitoring(self):
-        def telemetry_output(command):
+        def telemetry_output(command, *, timeout=None):
             if command == ["vm_stat"]:
                 return VM_STAT_OUTPUT
             if command == ["pmset", "-g", "therm"]:
@@ -533,16 +533,145 @@ class SupervisorTests(unittest.TestCase):
         self.assertGreaterEqual(len(telemetry["telemetry_errors"]), 2)
         self.assertTrue(all("private path" not in error for error in telemetry["telemetry_errors"]))
 
-    def test_optional_telemetry_attempts_a_final_process_sample_for_quick_child(self):
+    def test_live_child_gets_one_initial_sample_but_no_post_reap_sample(self):
+        class Child:
+            pid = 321
+            returncode: int | None = None
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                self.returncode = 0
+                return "", None
+
+        child = Child()
         commands: list[list[str]] = []
 
-        def telemetry_output(command):
+        def telemetry_output(command, *, timeout=None):
             commands.append(command)
             if command == ["vm_stat"]:
                 return VM_STAT_OUTPUT
             if command[:2] == ["pmset", "-g"]:
                 return "state"
             if command[:4] == ["ps", "-o", "rss=,vsz=,%cpu=", "-p"]:
+                self.assertIsNone(child.returncode)
+                self.assertEqual(len([item for item in commands if item[0] == "ps"]), 1)
+                return "5 6 7"
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        with mock.patch.object(bench.subprocess, "Popen", return_value=child):
+            with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+                with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                    _, safety = bench.supervise(
+                        ["worker"],
+                        initial_swap_bytes=0,
+                        max_seconds=1,
+                        capture_host_metrics=True,
+                    )
+
+        self.assertEqual(safety["host_telemetry"]["sample_count"], 1)
+        self.assertEqual(len([item for item in commands if item[0] == "ps"]), 1)
+        self.assertEqual(safety["host_telemetry"]["telemetry_errors"], [])
+
+    def test_already_exited_quick_child_has_no_process_sample_or_error(self):
+        class Child:
+            pid = 321
+            returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                return "", None
+
+        def telemetry_output(command, *, timeout=None):
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command[:2] == ["pmset", "-g"]:
+                return "state"
+            if command[0] == "ps":
+                raise AssertionError("a reaped child must not be sampled")
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        with mock.patch.object(bench.subprocess, "Popen", return_value=Child()):
+            with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+                with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                    _, safety = bench.supervise(
+                        ["worker"],
+                        initial_swap_bytes=0,
+                        max_seconds=1,
+                        capture_host_metrics=True,
+                    )
+
+        telemetry = safety["host_telemetry"]
+        self.assertEqual(telemetry["sample_count"], 0)
+        self.assertEqual(telemetry["telemetry_errors"], [])
+
+    def test_poll_safety_precedes_bounded_optional_process_telemetry(self):
+        class Child:
+            pid = 321
+            returncode: int | None = None
+
+            def __init__(self):
+                self.communicate_calls = 0
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                self.communicate_calls += 1
+                if self.communicate_calls == 1:
+                    raise subprocess.TimeoutExpired(["worker"], timeout)
+                self.returncode = 0
+                return "", None
+
+        child = Child()
+        events: list[str] = []
+        timeouts: list[float | None] = []
+
+        def telemetry_output(command, *, timeout=None):
+            timeouts.append(timeout)
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command[:2] == ["pmset", "-g"]:
+                return "state"
+            if command[0] == "ps":
+                events.append(f"ps-{child.communicate_calls}")
+                return "5 6 7"
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        def safe_snapshot():
+            events.append("safety")
+            return 50.0, 0.0
+
+        with mock.patch.object(bench.subprocess, "Popen", return_value=child):
+            with mock.patch.object(bench, "safety_snapshot", side_effect=safe_snapshot):
+                with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                    bench.supervise(
+                        ["worker"],
+                        initial_swap_bytes=0,
+                        max_seconds=1,
+                        capture_host_metrics=True,
+                    )
+
+        self.assertLess(events.index("safety"), events.index("ps-1"))
+        self.assertTrue(
+            all(timeout == bench.OPTIONAL_TELEMETRY_TIMEOUT_SECONDS for timeout in timeouts)
+        )
+
+    def test_optional_telemetry_timeout_is_bounded_and_nonfatal(self):
+        observed_timeouts: list[float | None] = []
+
+        def telemetry_output(command, *, timeout=None):
+            observed_timeouts.append(timeout)
+            if command == ["pmset", "-g", "therm"]:
+                raise subprocess.TimeoutExpired(command, timeout)
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command[:2] == ["pmset", "-g"]:
+                return "state"
+            if command[0] == "ps":
                 return "5 6 7"
             raise AssertionError(f"unexpected telemetry command: {command}")
 
@@ -555,8 +684,15 @@ class SupervisorTests(unittest.TestCase):
                     capture_host_metrics=True,
                 )
 
-        self.assertEqual(safety["host_telemetry"]["sample_count"], 1)
-        self.assertTrue(any(command[0] == "ps" for command in commands))
+        self.assertTrue(
+            all(
+                timeout == bench.OPTIONAL_TELEMETRY_TIMEOUT_SECONDS
+                for timeout in observed_timeouts
+            )
+        )
+        self.assertIn(
+            "thermal: TimeoutExpired", safety["host_telemetry"]["telemetry_errors"]
+        )
 
     def test_rejects_a_timeout_above_the_safety_cap(self):
         with self.assertRaisesRegex(ValueError, "between 0 and 600"):

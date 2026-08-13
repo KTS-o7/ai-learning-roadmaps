@@ -60,6 +60,7 @@ ALLOWED_MODEL_REVISIONS = {
     ),
 }
 MAX_RUN_SECONDS = 600.0
+OPTIONAL_TELEMETRY_TIMEOUT_SECONDS = 0.5
 LABEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PRIVATE_TELEMETRY_PATH = re.compile(r"/(?:Users|private|var|tmp)(?:/[^\s'\"]*)*")
 TELEMETRY_UUID = re.compile(
@@ -69,13 +70,15 @@ TELEMETRY_UUID = re.compile(
 TELEMETRY_SERIAL = re.compile(r"(?im)^(.*\bserial(?: number)?\s*[:=]\s*)\S+.*$")
 
 
-def checked_output(command: list[str]) -> str:
-    return subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+def checked_output(command: list[str], *, timeout: float | None = None) -> str:
+    arguments: dict[str, Any] = {
+        "check": True,
+        "capture_output": True,
+        "text": True,
+    }
+    if timeout is not None:
+        arguments["timeout"] = timeout
+    return subprocess.run(command, **arguments).stdout.strip()
 
 
 def safety_snapshot() -> tuple[float, float]:
@@ -254,7 +257,9 @@ def _capture_host_boundary(errors: list[str]) -> dict[str, Any]:
         ("power", ["pmset", "-g", "batt"], safe_telemetry_text),
     ):
         try:
-            snapshot[name] = parser(checked_output(command))
+            snapshot[name] = parser(
+                checked_output(command, timeout=OPTIONAL_TELEMETRY_TIMEOUT_SECONDS)
+            )
         except Exception as error:
             _record_telemetry_error(errors, name, error)
     return snapshot
@@ -264,14 +269,18 @@ def _capture_process_sample(
     process: subprocess.Popen[str], telemetry: dict[str, Any]
 ) -> None:
     """Sample an optional child process metric without changing supervision."""
+    if process.poll() is not None:
+        return
     try:
         sample = parse_process_snapshot(
             checked_output(
-                ["ps", "-o", "rss=,vsz=,%cpu=", "-p", str(process.pid)]
+                ["ps", "-o", "rss=,vsz=,%cpu=", "-p", str(process.pid)],
+                timeout=OPTIONAL_TELEMETRY_TIMEOUT_SECONDS,
             )
         )
     except Exception as error:
-        _record_telemetry_error(telemetry["telemetry_errors"], "process", error)
+        if process.poll() is None:
+            _record_telemetry_error(telemetry["telemetry_errors"], "process", error)
         return
     telemetry["sample_count"] += 1
     for maximum, field in (
@@ -324,12 +333,14 @@ def supervise(
         text=True,
         env=environment,
     )
+    started_at = time.monotonic()
     minimum_free_percent = 100.0
     maximum_swap_bytes = initial_swap_bytes
-    started_at = time.monotonic()
     output = ""
 
     try:
+        if host_telemetry is not None:
+            _capture_process_sample(process, host_telemetry)
         while True:
             elapsed = time.monotonic() - started_at
             remaining = max_seconds - elapsed
@@ -343,8 +354,6 @@ def supervise(
                 output, _ = process.communicate(timeout=min(poll_seconds, remaining))
                 break
             except subprocess.TimeoutExpired:
-                if host_telemetry is not None:
-                    _capture_process_sample(process, host_telemetry)
                 try:
                     free_percent, swap_used_bytes = safety_snapshot()
                 except Exception as error:
@@ -364,9 +373,13 @@ def supervise(
                     raise RuntimeError(
                         f"benchmark stopped for safety: {reason}\n{output}"
                     )
+                if host_telemetry is not None:
+                    _capture_process_sample(process, host_telemetry)
 
+        final_free_percent, final_swap_bytes = safety_snapshot()
+        minimum_free_percent = min(minimum_free_percent, final_free_percent)
+        maximum_swap_bytes = max(maximum_swap_bytes, final_swap_bytes)
         if host_telemetry is not None:
-            _capture_process_sample(process, host_telemetry)
             final_host = _capture_host_boundary(host_telemetry["telemetry_errors"])
             host_telemetry["final_vm_stat"] = final_host["vm_stat"]
             host_telemetry["final_thermal"] = final_host["thermal"]
@@ -381,9 +394,6 @@ def supervise(
                         host_telemetry["telemetry_errors"], "vm_stat_delta", error
                     )
 
-        final_free_percent, final_swap_bytes = safety_snapshot()
-        minimum_free_percent = min(minimum_free_percent, final_free_percent)
-        maximum_swap_bytes = max(maximum_swap_bytes, final_swap_bytes)
         if process.returncode != 0:
             raise RuntimeError(
                 f"benchmark child exited with status {process.returncode}\n{output}"
