@@ -88,10 +88,23 @@ class EvaluatorSourceEvidenceTests(unittest.TestCase):
             "tool_eval.subprocess.run",
             side_effect=(
                 subprocess.CompletedProcess(["git"], 0),
+                subprocess.CompletedProcess(["git"], 0),
                 subprocess.CalledProcessError(128, ["git", "show"]),
             ),
         ):
             with self.assertRaisesRegex(ValueError, "missing tool_eval.py"):
+                source_hashes_at_commit("a" * 40, tool_eval_source_hashes())
+
+    def test_source_hashes_at_commit_rejects_a_reachable_non_ancestor(self):
+        def git_run(command, **_kwargs):
+            if command[1] == "cat-file":
+                return subprocess.CompletedProcess(command, 0)
+            if command[1] == "merge-base":
+                return subprocess.CompletedProcess(command, 1)
+            raise AssertionError("blob lookup must not follow an unapproved commit")
+
+        with mock.patch("tool_eval.subprocess.run", side_effect=git_run):
+            with self.assertRaisesRegex(ValueError, "not an ancestor"):
                 source_hashes_at_commit("a" * 40, tool_eval_source_hashes())
 
     def test_measured_raw_rebuilds_the_same_summary_from_its_recorded_commit(self):

@@ -114,6 +114,17 @@ def source_hashes_at_commit(
         )
     except subprocess.CalledProcessError as error:
         raise ValueError("recorded evaluator commit is unreachable") from error
+    try:
+        ancestry = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            cwd=repository, check=False, capture_output=True,
+        )
+    except OSError as error:
+        raise ValueError("could not verify recorded evaluator commit ancestry") from error
+    if ancestry.returncode == 1:
+        raise ValueError("recorded evaluator commit is not an ancestor of HEAD")
+    if ancestry.returncode != 0:
+        raise ValueError("could not verify recorded evaluator commit ancestry")
     hashes: dict[str, str] = {}
     for name, path in allowed.items():
         relative_path = path.relative_to(repository).as_posix()
