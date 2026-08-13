@@ -33,13 +33,13 @@ All scoring is deterministic: complete JSON parsing, Draft 2020-12 validation, t
 
 Each generation attempt records native-template/tokenisation time, prompt and generated token counts, TTFT, MLX prompt TPS, derived prompt-to-first-token time, MLX generation TPS, post-first-token decode time/TPS, inference and total time, finish reason, output characters and MLX active/cache/peak bytes. The parent also records free-memory floor, swap growth, sampled child RSS/VSZ/CPU, `vm_stat` changes, and initial/final battery and thermal output.
 
-The parent stops and reaps the only model child if free memory falls below 10%, swap grows more than 1 GiB, monitoring fails, the child crashes or reaches 600 seconds. The worker sets a 10 GiB MLX memory guideline. Do not raise these limits to complete a run.
+The parent stops and reaps the only model child if free memory falls below 10%, swap grows more than 1 GiB, monitoring fails, the child crashes or reaches 600 seconds. Essential `memory_pressure` and swap probes each have a one-second timeout; a timeout is a monitoring failure and stops the child. The worker sets a 10 GiB MLX memory guideline. Do not raise these limits to complete a run.
 
 macOS does not safely expose calibrated energy, GPU utilisation, chassis temperature or per-process Metal allocation through this protocol. The evidence does not claim those metrics.
 
 ## Run once, after freezing inputs
 
-Use the repository environment and ensure the Mac is on AC power. Do not run another model process or server. The snapshot is expected to be present in the repository cache; omit `--allow-download` for a reproducible offline run.
+Use the repository environment and ensure the Mac is on AC power. Do not run another model process or server. The runner is offline-only: it has no download flag and requires the pinned snapshot to already be in the repository cache.
 
 ```bash
 .venv/bin/python experiments/mlx-qwen-tps/build_tool_eval_cases.py \
@@ -55,7 +55,7 @@ Use the repository environment and ensure the Mac is on AC power. Do not run ano
   --output experiments/mlx-qwen-tps/results/2026-08-13-m3-pro-tool-eval-summary.json
 ```
 
-The raw path and summary path are create-only. The analyzer refuses a raw record if its model revision, case/filler hashes, current evaluator-source hashes, schema or case IDs do not match. It writes the raw file SHA-256 into the summary.
+The raw path and summary path are create-only. The analyzer refuses a raw record if its model revision, case/filler hashes, schema or case IDs do not match. It verifies evaluator-source hashes against the repository blobs at the raw record's immutable `evaluator_commit`, rather than the current checkout: later evaluator hardening must not invalidate an already immutable run. The parent still validates a newly received child payload against its current checked-out files. The analyzer writes the raw file SHA-256 into the summary.
 
 ## Interpretation boundary
 

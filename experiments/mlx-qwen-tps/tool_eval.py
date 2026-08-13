@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -24,7 +25,14 @@ from bench import (
     supervise,
     validate_model_selection,
 )
-from benchlib import validate_revision, write_json_exclusive
+from benchlib import (
+    GIB,
+    MAX_SWAP_GROWTH_BYTES,
+    MIN_FREE_PERCENT,
+    validate_revision,
+    vm_stat_delta,
+    write_json_exclusive,
+)
 from tool_eval_lib import (
     load_cases,
     parse_tool_eval_payload,
@@ -82,6 +90,47 @@ def evaluator_commit() -> str:
 
 def source_hashes() -> dict[str, str]:
     return {path.name: sha256_file(path) for path in SOURCE_PATHS}
+
+
+def source_hashes_at_commit(
+    commit: str, recorded_hashes: dict[str, str]
+) -> dict[str, str]:
+    """Hash only allowlisted evaluator files from an immutable local Git commit."""
+    if not isinstance(commit, str) or not _COMMIT_SHA.fullmatch(commit):
+        raise ValueError("evaluator commit must be a lowercase 40-character SHA")
+    allowed = {path.name: path for path in SOURCE_PATHS}
+    if not isinstance(recorded_hashes, dict) or set(recorded_hashes) != set(allowed):
+        raise ValueError("recorded source hashes must name exactly the allowlisted files")
+    if not all(
+        isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+        for digest in recorded_hashes.values()
+    ):
+        raise ValueError("recorded source hashes must be SHA-256 digests")
+    repository = EXPERIMENT_DIR.parents[1]
+    try:
+        subprocess.run(
+            ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+            cwd=repository, check=True, capture_output=True,
+        )
+    except subprocess.CalledProcessError as error:
+        raise ValueError("recorded evaluator commit is unreachable") from error
+    hashes: dict[str, str] = {}
+    for name, path in allowed.items():
+        relative_path = path.relative_to(repository).as_posix()
+        try:
+            blob = subprocess.run(
+                ["git", "show", f"{commit}:{relative_path}"],
+                cwd=repository, check=True, capture_output=True,
+            ).stdout
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"recorded evaluator commit is missing {name}") from error
+        hashes[name] = hashlib.sha256(blob).hexdigest()
+    return hashes
+
+
+def resolve_evaluation_snapshot(model_id: str, revision: str) -> tuple[Path, str]:
+    """Resolve only an already-cached snapshot for the fixed evaluation."""
+    return resolve_snapshot(model_id, revision, allow_download=False)
 
 
 def _finite_json(value: Any) -> bool:
@@ -392,33 +441,76 @@ def validate_raw_payload(
         raise ValueError("raw evidence safety is required")
     for name in ("initial_swap_bytes", "maximum_swap_bytes", "swap_growth_bytes", "minimum_free_percent", "memory_floor_percent", "swap_growth_limit_bytes", "mlx_memory_guideline_bytes", "maximum_run_seconds"):
         _finite_nonnegative(safety.get(name), f"raw evidence safety {name}")
-    if safety["maximum_run_seconds"] != MAX_RUN_SECONDS or safety["mlx_memory_guideline_bytes"] != MEMORY_LIMIT_GIB * 1024**3:
+    if (
+        safety["maximum_run_seconds"] != MAX_RUN_SECONDS
+        or safety["memory_floor_percent"] != MIN_FREE_PERCENT
+        or safety["swap_growth_limit_bytes"] != float(MAX_SWAP_GROWTH_BYTES)
+        or safety["mlx_memory_guideline_bytes"] != float(MEMORY_LIMIT_GIB * GIB)
+    ):
         raise ValueError("raw evidence safety limits do not match the fixed protocol")
+    if safety["maximum_swap_bytes"] < safety["initial_swap_bytes"]:
+        raise ValueError("raw evidence maximum swap cannot precede initial swap")
+    if not math.isclose(
+        safety["swap_growth_bytes"],
+        safety["maximum_swap_bytes"] - safety["initial_swap_bytes"],
+        rel_tol=1e-12,
+        abs_tol=1e-6,
+    ):
+        raise ValueError("raw evidence swap growth does not match swap observations")
+    if not 0 <= safety["minimum_free_percent"] <= 100:
+        raise ValueError("raw evidence minimum free percent is outside its range")
+    if safety["minimum_free_percent"] < safety["memory_floor_percent"]:
+        raise ValueError("raw evidence completed below the memory floor")
+    if safety["swap_growth_bytes"] > safety["swap_growth_limit_bytes"]:
+        raise ValueError("raw evidence completed above the swap growth limit")
     telemetry = safety.get("host_telemetry")
     if not isinstance(telemetry, dict):
         raise ValueError("raw evidence host telemetry is required")
-    if type(telemetry.get("sample_count")) is not int or telemetry["sample_count"] < 0:
+    expected_telemetry_fields = {
+        "sample_count", "telemetry_errors", "max_rss_bytes", "max_vsz_bytes",
+        "max_cpu_percent", "initial_thermal", "final_thermal", "initial_power",
+        "final_power", "initial_vm_stat", "final_vm_stat", "vm_stat_delta",
+    }
+    if set(telemetry) != expected_telemetry_fields:
+        raise ValueError("raw evidence host telemetry fields are incomplete")
+    if type(telemetry["sample_count"]) is not int or telemetry["sample_count"] < 0:
         raise ValueError("raw evidence host telemetry sample_count is invalid")
     if not isinstance(telemetry.get("telemetry_errors"), list) or not all(isinstance(item, str) for item in telemetry["telemetry_errors"]):
         raise ValueError("raw evidence host telemetry errors are invalid")
     for name in ("max_rss_bytes", "max_vsz_bytes", "max_cpu_percent"):
-        if name not in telemetry:
-            raise ValueError(f"raw evidence host telemetry {name} is required")
         value = telemetry.get(name)
         if value is not None:
-            _finite_nonnegative(value, f"raw evidence host telemetry {name}")
+            _finite_nonnegative(
+                value, f"raw evidence host telemetry {name}",
+                integer=name in ("max_rss_bytes", "max_vsz_bytes"),
+            )
     for name in ("initial_thermal", "final_thermal", "initial_power", "final_power"):
-        if name not in telemetry:
-            raise ValueError(f"raw evidence host telemetry {name} is required")
         value = telemetry.get(name)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"raw evidence host telemetry {name} must be text or null")
     for name in ("initial_vm_stat", "final_vm_stat", "vm_stat_delta"):
-        if name not in telemetry:
-            raise ValueError(f"raw evidence host telemetry {name} is required")
         value = telemetry.get(name)
         if value is not None and not isinstance(value, dict):
             raise ValueError(f"raw evidence host telemetry {name} must be an object or null")
+    initial_vm_stat = telemetry["initial_vm_stat"]
+    final_vm_stat = telemetry["final_vm_stat"]
+    for snapshot in (initial_vm_stat, final_vm_stat):
+        if snapshot is not None:
+            try:
+                vm_stat_delta(snapshot, snapshot)
+            except ValueError as error:
+                raise ValueError(
+                    "raw evidence host telemetry vm_stat snapshots are invalid"
+                ) from error
+    if initial_vm_stat is not None and final_vm_stat is not None:
+        try:
+            expected_delta = vm_stat_delta(initial_vm_stat, final_vm_stat)
+        except ValueError as error:
+            raise ValueError("raw evidence host telemetry vm_stat snapshots are invalid") from error
+        if not _typed_json_equal(telemetry["vm_stat_delta"], expected_delta):
+            raise ValueError("raw evidence host telemetry vm_stat delta is inconsistent")
+    elif telemetry["vm_stat_delta"] is not None:
+        raise ValueError("raw evidence host telemetry vm_stat delta lacks both snapshots")
     validate_evaluation_cases(payload.get("cases"), cases=cases)
 
 
@@ -456,7 +548,9 @@ def run(args: argparse.Namespace) -> None:
     hashes = source_hashes()
     initial = require_preflight()
     with exclusive_benchmark_lock():
-        snapshot, resolved_revision = resolve_snapshot(args.model, args.revision, allow_download=args.allow_download)
+        snapshot, resolved_revision = resolve_evaluation_snapshot(
+            args.model, args.revision
+        )
         command = [
             str(EXPECTED_VENV / "bin" / "python"), str(WORKER_PATH),
             "--model", str(snapshot), "--cases", str(CASES_PATH), "--fillers", str(FILLERS_PATH),
@@ -494,7 +588,6 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--model", default=MODEL_ID)
     run_parser.add_argument("--revision", default=MODEL_REVISION)
     run_parser.add_argument("--max-seconds", type=float, default=MAX_RUN_SECONDS)
-    run_parser.add_argument("--allow-download", action="store_true")
     return parser
 
 

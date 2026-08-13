@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 EXPERIMENT_DIR = Path(__file__).resolve().parents[1]
@@ -28,6 +30,7 @@ from tool_eval_lib import (  # noqa: E402
     validate_case_bundle,
     wilson_interval,
 )
+from benchlib import vm_stat_delta  # noqa: E402
 from tool_eval_worker import (  # noqa: E402
     canonicalize_fillers,
     _generate_attempt,
@@ -40,14 +43,73 @@ from tool_eval import (  # noqa: E402
     MODEL_ID,
     MODEL_REVISION,
     public_command as tool_eval_public_command,
+    resolve_evaluation_snapshot,
+    source_hashes_at_commit,
     source_hashes as tool_eval_source_hashes,
     validate_evaluation_cases,
     validate_raw_payload,
     validate_worker_payload,
 )
+from analyze_tool_eval import build_summary  # noqa: E402
 
 
 BUCKETS = (512, 1024, 2048, 4096)
+
+
+class ToolEvalCliTests(unittest.TestCase):
+    def test_cli_has_no_download_escape_hatch_and_resolver_is_offline(self):
+        import tool_eval
+
+        parser = tool_eval.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args([
+                "run", "--label", "test", "--output", "experiments/mlx-qwen-tps/results/raw/test.json",
+                "--allow-download",
+            ])
+        with mock.patch.object(tool_eval, "resolve_snapshot", return_value=(Path("/model"), MODEL_REVISION)) as resolve:
+            self.assertEqual(
+                resolve_evaluation_snapshot(MODEL_ID, MODEL_REVISION),
+                (Path("/model"), MODEL_REVISION),
+            )
+        resolve.assert_called_once_with(MODEL_ID, MODEL_REVISION, allow_download=False)
+
+
+class EvaluatorSourceEvidenceTests(unittest.TestCase):
+    def test_source_hashes_at_commit_rejects_untrusted_commit_and_names(self):
+        with self.assertRaisesRegex(ValueError, "40-character"):
+            source_hashes_at_commit("not-a-commit", {"tool_eval.py": "a" * 64})
+        with self.assertRaisesRegex(ValueError, "allowlisted"):
+            source_hashes_at_commit("0" * 40, {"unknown.py": "a" * 64})
+        with self.assertRaisesRegex(ValueError, "unreachable"):
+            source_hashes_at_commit("0" * 40, tool_eval_source_hashes())
+
+    def test_source_hashes_at_commit_rejects_a_missing_allowlisted_blob(self):
+        with mock.patch(
+            "tool_eval.subprocess.run",
+            side_effect=(
+                subprocess.CompletedProcess(["git"], 0),
+                subprocess.CalledProcessError(128, ["git", "show"]),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "missing tool_eval.py"):
+                source_hashes_at_commit("a" * 40, tool_eval_source_hashes())
+
+    def test_measured_raw_rebuilds_the_same_summary_from_its_recorded_commit(self):
+        raw_path = EXPERIMENT_DIR / "results" / "raw" / "tool-eval-qwen35-2b-q4.json"
+        summary_path = EXPERIMENT_DIR / "results" / "2026-08-13-m3-pro-tool-eval-summary.json"
+        if not raw_path.is_file() or not summary_path.is_file():
+            self.skipTest("measured evidence is not available in this checkout")
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            source_hashes_at_commit(raw["evaluator_commit"], raw["source_hashes"]),
+            raw["source_hashes"],
+        )
+        expected_bytes = summary_path.read_bytes()
+        rebuilt = json.dumps(
+            build_summary(raw_path), indent=2, sort_keys=True, ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8") + b"\n"
+        self.assertEqual(rebuilt, expected_bytes)
 
 
 def structured_case(case_id: str = "structured-001") -> dict:
@@ -811,14 +873,14 @@ class ParentPayloadTests(unittest.TestCase):
             "safety": {
                 "initial_swap_bytes": 1.0, "maximum_swap_bytes": 1.0, "swap_growth_bytes": 0.0,
                 "minimum_free_percent": 20.0, "memory_floor_percent": 10.0,
-                "swap_growth_limit_bytes": 1.0, "mlx_memory_guideline_bytes": 10 * 1024**3,
+                "swap_growth_limit_bytes": 1024**3, "mlx_memory_guideline_bytes": 10 * 1024**3,
                 "maximum_run_seconds": 600.0,
                 "host_telemetry": {
                     "sample_count": 1, "telemetry_errors": [], "max_rss_bytes": 1,
                     "max_vsz_bytes": 2, "max_cpu_percent": 3.0,
                     "initial_thermal": "normal", "final_thermal": "normal",
                     "initial_power": "AC", "final_power": "AC",
-                    "initial_vm_stat": {}, "final_vm_stat": {}, "vm_stat_delta": {},
+                    "initial_vm_stat": None, "final_vm_stat": None, "vm_stat_delta": None,
                 },
             },
             "cases": [self.result(case) for case in cases],
@@ -831,6 +893,52 @@ class ParentPayloadTests(unittest.TestCase):
         corrupted = json.loads(json.dumps(raw))
         del corrupted["cases"][0]["attempts"][0]["mlx_peak_bytes"]
         with self.assertRaisesRegex(ValueError, "mlx_peak_bytes"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        for field, value in (
+            ("maximum_run_seconds", 599.0),
+            ("memory_floor_percent", 9.0),
+            ("swap_growth_limit_bytes", 1.0),
+            ("mlx_memory_guideline_bytes", 1.0),
+        ):
+            corrupted = json.loads(json.dumps(raw))
+            corrupted["safety"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "safety limits"):
+                validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["safety"]["maximum_swap_bytes"] = 0.0
+        with self.assertRaisesRegex(ValueError, "maximum swap"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["safety"]["swap_growth_bytes"] = 1.0
+        with self.assertRaisesRegex(ValueError, "swap growth does not"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["safety"]["minimum_free_percent"] = 9.0
+        with self.assertRaisesRegex(ValueError, "memory floor"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["safety"]["host_telemetry"].pop("sample_count")
+        with self.assertRaisesRegex(ValueError, "telemetry fields"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["safety"]["host_telemetry"]["initial_vm_stat"] = {}
+        with self.assertRaisesRegex(ValueError, "vm_stat snapshots"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        vm_stat = {
+            "page_size_bytes": 4096,
+            "pages_free": 1, "pages_active": 2, "pages_inactive": 3,
+            "pages_wired": 4, "pages_compressor": 5,
+            "compressions": 6, "decompressions": 7, "pageins": 8,
+            "pageouts": 9, "swapins": 10, "swapouts": 11,
+        }
+        corrupted = json.loads(json.dumps(raw))
+        telemetry = corrupted["safety"]["host_telemetry"]
+        telemetry["initial_vm_stat"] = vm_stat
+        telemetry["final_vm_stat"] = vm_stat.copy()
+        telemetry["vm_stat_delta"] = vm_stat_delta(vm_stat, vm_stat)
+        validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        telemetry["vm_stat_delta"]["pageins"] = 1
+        with self.assertRaisesRegex(ValueError, "vm_stat delta"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
 
     def test_raw_evidence_recomputes_scores_and_allows_only_four_sequences(self):
@@ -865,7 +973,7 @@ class ParentPayloadTests(unittest.TestCase):
             "model_load_seconds": 1.0, "warmup": {"seconds": 0.1, "max_tokens": 1}, "worker_log": "",
             "label": "test", "model": {"id": MODEL_ID, "revision": MODEL_REVISION}, "command": ["python"], "environment": {"python": "3.12"},
             "safety": {
-                "initial_swap_bytes": 1.0, "maximum_swap_bytes": 1.0, "swap_growth_bytes": 0.0, "minimum_free_percent": 20.0, "memory_floor_percent": 10.0, "swap_growth_limit_bytes": 1.0, "mlx_memory_guideline_bytes": 10 * 1024**3, "maximum_run_seconds": 600.0,
+                "initial_swap_bytes": 1.0, "maximum_swap_bytes": 1.0, "swap_growth_bytes": 0.0, "minimum_free_percent": 20.0, "memory_floor_percent": 10.0, "swap_growth_limit_bytes": 1024**3, "mlx_memory_guideline_bytes": 10 * 1024**3, "maximum_run_seconds": 600.0,
                 "host_telemetry": {"sample_count": 0, "telemetry_errors": [], "max_rss_bytes": None, "max_vsz_bytes": None, "max_cpu_percent": None, "initial_thermal": None, "final_thermal": None, "initial_power": None, "final_power": None, "initial_vm_stat": None, "final_vm_stat": None, "vm_stat_delta": None},
             },
             "cases": results,

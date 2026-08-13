@@ -60,6 +60,10 @@ ALLOWED_MODEL_REVISIONS = {
     ),
 }
 MAX_RUN_SECONDS = 600.0
+# Safety probes gate the model child, so they must finish far sooner than the
+# normal two-second supervisor cadence. One second leaves local macOS commands
+# ample room while preventing a wedged probe from bypassing the 600-second cap.
+SAFETY_PROBE_TIMEOUT_SECONDS = 1.0
 OPTIONAL_TELEMETRY_TIMEOUT_SECONDS = 0.5
 LABEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PRIVATE_TELEMETRY_PATH = re.compile(r"/(?:Users|private|var|tmp)(?:/[^\s'\"]*)*")
@@ -82,9 +86,15 @@ def checked_output(command: list[str], *, timeout: float | None = None) -> str:
 
 
 def safety_snapshot() -> tuple[float, float]:
-    free_percent = parse_free_percent(checked_output(["memory_pressure", "-Q"]))
+    free_percent = parse_free_percent(
+        checked_output(
+            ["memory_pressure", "-Q"], timeout=SAFETY_PROBE_TIMEOUT_SECONDS
+        )
+    )
     swap_used_bytes = parse_swap_used_bytes(
-        checked_output(["sysctl", "vm.swapusage"])
+        checked_output(
+            ["sysctl", "vm.swapusage"], timeout=SAFETY_PROBE_TIMEOUT_SECONDS
+        )
     )
     return free_percent, swap_used_bytes
 

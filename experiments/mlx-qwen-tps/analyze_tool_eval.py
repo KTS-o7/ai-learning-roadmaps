@@ -10,7 +10,13 @@ from typing import Any
 
 from bench import EXPERIMENT_DIR, safe_output_path
 from benchlib import write_json_exclusive
-from tool_eval import CASES_PATH, FILLERS_PATH, MAX_CASES, source_hashes, validate_raw_payload
+from tool_eval import (
+    CASES_PATH,
+    FILLERS_PATH,
+    MAX_CASES,
+    source_hashes_at_commit,
+    validate_raw_payload,
+)
 from tool_eval_lib import load_cases, sha256_file, strict_json_loads, summarize_evaluation, validate_case_bundle
 
 
@@ -30,7 +36,9 @@ def validate_raw_evidence(payload: dict[str, Any]) -> None:
         cases=cases,
         case_hash=sha256_file(CASES_PATH),
         filler_hash=sha256_file(FILLERS_PATH),
-        expected_source_hashes=source_hashes(),
+        expected_source_hashes=source_hashes_at_commit(
+            payload.get("evaluator_commit"), payload.get("source_hashes")
+        ),
     )
 
 

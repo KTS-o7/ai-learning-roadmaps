@@ -442,6 +442,32 @@ class RunnerContractTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_essential_safety_probes_use_a_short_explicit_timeout(self):
+        with mock.patch.object(
+            bench, "checked_output", side_effect=(
+                "System-wide memory free percentage: 50%",
+                "vm.swapusage: total = 16.00G  used = 0.00M  free = 16.00G",
+            )
+        ) as checked:
+            self.assertEqual(bench.safety_snapshot(), (50.0, 0.0))
+
+        self.assertEqual(
+            checked.call_args_list,
+            [
+                mock.call(["memory_pressure", "-Q"], timeout=bench.SAFETY_PROBE_TIMEOUT_SECONDS),
+                mock.call(["sysctl", "vm.swapusage"], timeout=bench.SAFETY_PROBE_TIMEOUT_SECONDS),
+            ],
+        )
+
+    def test_preflight_fails_closed_when_an_essential_probe_times_out(self):
+        with mock.patch.object(
+            bench,
+            "safety_snapshot",
+            side_effect=subprocess.TimeoutExpired(["memory_pressure", "-Q"], 1),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                bench.preflight_failures()
+
     def test_default_supervision_keeps_the_existing_safety_shape_and_skips_telemetry(self):
         with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
             with mock.patch.object(
@@ -712,6 +738,31 @@ class SupervisorTests(unittest.TestCase):
             )
             with mock.patch.object(
                 bench, "safety_snapshot", side_effect=RuntimeError("monitor failed")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "safety monitoring failed"):
+                    bench.supervise(
+                        [sys.executable, "-c", child],
+                        initial_swap_bytes=0,
+                        max_seconds=5,
+                        poll_seconds=0.05,
+                    )
+
+            child_pid = int(pid_path.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+    def test_safety_probe_timeout_terminates_and_reaps_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_path = Path(directory) / "child.pid"
+            child = (
+                "import os,time,pathlib; "
+                f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+            with mock.patch.object(
+                bench,
+                "safety_snapshot",
+                side_effect=subprocess.TimeoutExpired(["memory_pressure", "-Q"], 1),
             ):
                 with self.assertRaisesRegex(RuntimeError, "safety monitoring failed"):
                     bench.supervise(
