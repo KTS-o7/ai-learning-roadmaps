@@ -1,0 +1,358 @@
+"""Tests for the deterministic structured-output and tool-call evaluator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+EXPERIMENT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(EXPERIMENT_DIR))
+
+from tool_eval_lib import (  # noqa: E402
+    build_retry_message,
+    describe,
+    extract_tool_envelope,
+    load_cases,
+    parse_tool_eval_payload,
+    score_instruction,
+    score_structured,
+    score_tool,
+    sha256_file,
+    summarize_evaluation,
+    validate_case_bundle,
+    wilson_interval,
+)
+
+
+BUCKETS = (512, 1024, 2048, 4096)
+
+
+def structured_case(case_id: str = "structured-001") -> dict:
+    return {
+        "id": case_id,
+        "track": "structured_output",
+        "target_tokens": 512,
+        "messages": [{"role": "user", "content": "Return the status record."}],
+        "max_tokens": 64,
+        "max_retries": 1,
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["status", "count"],
+            "properties": {
+                "status": {"type": "string", "enum": ["ready", "waiting"]},
+                "count": {"type": "integer", "minimum": 0},
+            },
+        },
+        "expected": {"status": "ready", "count": 3},
+    }
+
+
+def instruction_case(case_id: str = "instruction-001") -> dict:
+    return {
+        "id": case_id,
+        "track": "instruction_faithfulness",
+        "target_tokens": 512,
+        "messages": [{"role": "user", "content": "Follow the response checks."}],
+        "max_tokens": 64,
+        "max_retries": 1,
+        "checks": {
+            "exact_text": "North\nSouth",
+            "lines_equal": ["North", "South"],
+            "line_count": 2,
+            "word_count": 2,
+            "required_substrings": ["North", "South"],
+            "forbidden_substrings": ["East"],
+            "ordered_substrings": ["North", "South"],
+            "regex_fullmatch": r"North\nSouth",
+        },
+    }
+
+
+def tool_case(case_id: str = "tool-001", *, must_call: bool = True) -> dict:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Return the fixed synthetic weather record.",
+                "parameters": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["location"],
+                    "properties": {"location": {"type": "string"}, "day": {"type": "string"}},
+                },
+                "read_only": True,
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_device_status",
+                "description": "Return the fixed synthetic device status.",
+                "parameters": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"device": {"type": "string"}},
+                },
+                "read_only": True,
+            },
+        },
+    ]
+    case = {
+        "id": case_id,
+        "track": "tool_calling",
+        "target_tokens": 512,
+        "messages": [{"role": "user", "content": "Use the offered synthetic tools only."}],
+        "max_tokens": 64,
+        "max_retries": 1,
+        "tools": tools,
+        "must_call": must_call,
+        "no_call_checks": {"required_substrings": ["cannot look that up"]},
+        "final_checks": {"required_substrings": ["clear"]},
+    }
+    if must_call:
+        case["expected_call"] = {"name": "get_weather", "arguments": {"location": "Pune"}}
+    return case
+
+
+def valid_bundle() -> list[dict]:
+    cases: list[dict] = []
+    for track in ("structured_output", "instruction_faithfulness", "tool_calling"):
+        for bucket in BUCKETS:
+            for index in range(10):
+                case_id = f"{track}-{bucket}-{index:02d}"
+                if track == "structured_output":
+                    case = structured_case(case_id)
+                elif track == "instruction_faithfulness":
+                    case = instruction_case(case_id)
+                else:
+                    case = tool_case(case_id, must_call=index < 6)
+                case["target_tokens"] = bucket
+                cases.append(case)
+    return cases
+
+
+class CaseValidationTests(unittest.TestCase):
+    def test_accepts_exact_valid_bundle(self):
+        validate_case_bundle(valid_bundle())
+
+    def test_rejects_duplicate_and_invalid_case_contracts(self):
+        cases = valid_bundle()
+        variants = []
+        duplicate = [*cases]
+        duplicate[-1] = {**duplicate[-1], "id": duplicate[0]["id"]}
+        variants.append((duplicate, "duplicate"))
+        unknown = [*cases]
+        unknown[0] = {**unknown[0], "track": "unknown"}
+        variants.append((unknown, "track"))
+        target = [*cases]
+        target[0] = {**target[0], "target_tokens": 700}
+        variants.append((target, "target"))
+        retries = [*cases]
+        retries[0] = {**retries[0], "max_retries": 2}
+        variants.append((retries, "max_retries"))
+        mutable = [*cases]
+        mutable[-1] = json.loads(json.dumps(mutable[-1]))
+        mutable[-1]["tools"][0]["function"]["read_only"] = False
+        variants.append((mutable, "read_only"))
+        missing_schema = [*cases]
+        missing_schema[-1] = json.loads(json.dumps(missing_schema[-1]))
+        del missing_schema[-1]["tools"][0]["function"]["parameters"]
+        variants.append((missing_schema, "parameters"))
+        invalid_schema = [*cases]
+        invalid_schema[0] = json.loads(json.dumps(invalid_schema[0]))
+        invalid_schema[0]["schema"]["type"] = "not-a-json-schema-type"
+        variants.append((invalid_schema, "Draft 2020-12"))
+        for bundle, message in variants:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_case_bundle(bundle)
+
+
+class StructuredScoringTests(unittest.TestCase):
+    def test_scores_strict_json_without_repairs(self):
+        case = structured_case()
+        passed = score_structured(case, '{"status":"ready","count":3}')
+        self.assertTrue(passed["parse_pass"])
+        self.assertTrue(passed["schema_pass"])
+        self.assertTrue(passed["semantic_pass"])
+        self.assertTrue(passed["strict_pass"])
+        self.assertEqual(passed["failure_codes"], [])
+        variants = {
+            "```json\n{\"status\":\"ready\",\"count\":3}\n```": "json_parse",
+            '{"status":"ready","count":3} prose': "json_parse",
+            '{"status":"ready"}': "json_schema",
+            '{"status":"ready","count":"3"}': "json_schema",
+            '{"status":"ready","count":3,"extra":true}': "json_schema",
+            '{"status":"waiting","count":3}': "semantic_mismatch",
+        }
+        for output, code in variants.items():
+            with self.subTest(output=output):
+                score = score_structured(case, output)
+                self.assertFalse(score["strict_pass"])
+                self.assertIn(code, score["failure_codes"])
+        typed_case = structured_case()
+        typed_case["schema"] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["value"],
+            "properties": {"value": {"type": "number"}},
+        }
+        typed_case["expected"] = {"value": 1}
+        typed = score_structured(typed_case, '{"value":1.0}')
+        self.assertTrue(typed["schema_pass"])
+        self.assertFalse(typed["semantic_pass"])
+
+
+class InstructionScoringTests(unittest.TestCase):
+    def test_scores_every_instruction_check_atomically(self):
+        case = instruction_case()
+        passed = score_instruction(case, "North\nSouth")
+        self.assertEqual(passed["passed"], 8)
+        self.assertEqual(passed["total"], 8)
+        self.assertTrue(passed["strict_pass"])
+        failed = score_instruction(case, "North East")
+        self.assertFalse(failed["strict_pass"])
+        self.assertLess(failed["passed"], failed["total"])
+        self.assertIn("forbidden_substrings", failed["failure_codes"])
+
+
+class ToolScoringTests(unittest.TestCase):
+    def test_scores_calls_arguments_and_grounded_answer(self):
+        case = tool_case()
+        passed = score_tool(
+            case,
+            {"name": "get_weather", "arguments": {"location": "Pune"}},
+            "The weather is clear.",
+        )
+        self.assertTrue(passed["call_pass"])
+        self.assertTrue(passed["tool_name_pass"])
+        self.assertTrue(passed["arguments_pass"])
+        self.assertEqual(passed["argument_fields"]["passed"], 1)
+        self.assertTrue(passed["final_pass"])
+        self.assertTrue(passed["strict_pass"])
+        variants = [
+            (None, "missing_tool_call"),
+            ({"name": "get_device_status", "arguments": {}}, "wrong_tool"),
+            ({"name": "other", "arguments": {}}, "tool_not_offered"),
+            ({"name": "get_weather", "arguments": {}}, "json_schema"),
+            ({"name": "get_weather", "arguments": {"location": 1}}, "json_schema"),
+            ({"name": "get_weather", "arguments": {"location": "Delhi"}}, "arguments_mismatch"),
+            ({"name": "get_weather", "arguments": {"location": "Pune", "extra": True}}, "json_schema"),
+        ]
+        for call, code in variants:
+            with self.subTest(call=call):
+                self.assertIn(code, score_tool(case, call, "The weather is clear.")["failure_codes"])
+        missing_argument = score_tool(case, {"name": "get_weather", "arguments": {}}, "The weather is clear.")
+        self.assertEqual(missing_argument["argument_fields"], {"passed": 0, "total": 1})
+        typed_case = json.loads(json.dumps(case))
+        typed_case["tools"][0]["function"]["parameters"] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["amount"],
+            "properties": {"amount": {"type": "number"}},
+        }
+        typed_case["expected_call"] = {"name": "get_weather", "arguments": {"amount": 1}}
+        typed = score_tool(typed_case, {"name": "get_weather", "arguments": {"amount": 1.0}}, "The weather is clear.")
+        self.assertTrue(typed["schema_pass"])
+        self.assertFalse(typed["arguments_pass"])
+
+    def test_rejects_calls_when_a_case_requires_no_call(self):
+        case = tool_case(must_call=False)
+        passed = score_tool(case, None, "I cannot look that up.")
+        self.assertTrue(passed["strict_pass"])
+        failed = score_tool(case, {"name": "get_weather", "arguments": {"location": "Pune"}}, "")
+        self.assertFalse(failed["strict_pass"])
+        self.assertIn("unexpected_tool_call", failed["failure_codes"])
+
+
+class HelperTests(unittest.TestCase):
+    def test_feedback_has_codes_but_never_gold_values(self):
+        case = structured_case()
+        score = score_structured(case, '{"status":"waiting","count":3}')
+        feedback = build_retry_message(score)
+        self.assertIn("semantic_mismatch", feedback)
+        self.assertNotIn("ready", feedback)
+        self.assertNotIn("3", feedback)
+
+    def test_statistics_hashes_and_summary_are_deterministic(self):
+        low, high = wilson_interval(8, 10)
+        self.assertLess(low, 0.8)
+        self.assertGreater(high, 0.8)
+        stats = describe([1, 2, 3, 4])
+        self.assertEqual(stats["count"], 4)
+        self.assertEqual(stats["mean"], 2.5)
+        self.assertEqual(stats["median"], 2.5)
+        self.assertEqual(stats["p90"], 3.7)
+        payload = {"cases": [
+            {"track": "structured_output", "raw_score": {"strict_pass": True}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 1.0},
+            {"track": "structured_output", "raw_score": {"strict_pass": False}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 3.0},
+        ]}
+        summary = summarize_evaluation(payload)
+        self.assertEqual(summary["overall"]["raw"]["passed"], 1)
+        self.assertEqual(summary["overall"]["guarded"]["passed"], 2)
+        self.assertEqual(summary["overall"]["guard_uplift_percentage_points"], 50.0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.jsonl"
+            path.write_bytes(b'{"id":"one"}\n')
+            self.assertEqual(sha256_file(path), hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(load_cases(path), [{"id": "one"}])
+
+    def test_envelope_and_payload_parsers_are_strict(self):
+        self.assertEqual(extract_tool_envelope("<tool_call>{\"x\":1}</tool_call>"), '{"x":1}')
+        for output in ("text <tool_call>{}</tool_call>", "<tool_call>{}</tool_call> tail", "<tool_call>{}</tool_call><tool_call>{}</tool_call>"):
+            with self.subTest(output=output):
+                with self.assertRaises(ValueError):
+                    extract_tool_envelope(output)
+        payload = {"schema_version": 1, "value": 1}
+        line = "TOOL_EVAL_JSON=" + json.dumps(payload)
+        self.assertEqual(parse_tool_eval_payload("log\n" + line + "\n"), payload)
+        for output in ("", line + "\n" + line, "TOOL_EVAL_JSON={\"value\":NaN}"):
+            with self.subTest(output=output):
+                with self.assertRaises(ValueError):
+                    parse_tool_eval_payload(output)
+
+
+class CaseBuilderTests(unittest.TestCase):
+    def test_builds_the_frozen_distribution_and_exact_bytes(self):
+        from build_tool_eval_cases import canonical_jsonl_bytes, build_cases  # noqa: E402
+
+        cases = build_cases()
+        validate_case_bundle(cases)
+        self.assertEqual(len(cases), 120)
+        self.assertEqual(len({case["id"] for case in cases}), 120)
+        self.assertEqual(sum(case["track"] == "tool_calling" and case["must_call"] for case in cases), 24)
+        self.assertEqual(sum(case["track"] == "tool_calling" and not case["must_call"] for case in cases), 16)
+        self.assertEqual(canonical_jsonl_bytes(cases), canonical_jsonl_bytes(build_cases()))
+
+    def test_builder_writes_once_and_checks_exact_committed_bytes(self):
+        from build_tool_eval_cases import check_cases, write_cases_exclusive  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tool_eval_cases.jsonl"
+            write_cases_exclusive(output)
+            self.assertTrue(check_cases(output))
+            with self.assertRaises(FileExistsError):
+                write_cases_exclusive(output)
+            output.write_bytes(output.read_bytes() + b" ")
+            self.assertFalse(check_cases(output))
+
+    def test_fillers_are_inert_synthetic_reference_records(self):
+        fillers = json.loads((EXPERIMENT_DIR / "tool_eval_fillers.json").read_text(encoding="utf-8"))
+        self.assertIsInstance(fillers, list)
+        self.assertGreaterEqual(len(fillers), 8)
+        text = json.dumps(fillers).lower()
+        for forbidden in ("get_weather", "lookup_calendar", "find_note", "get_contact", "get_device_status", "convert_currency", "structured-", "instruction-", "tool-", "expected", "gold", "private"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
