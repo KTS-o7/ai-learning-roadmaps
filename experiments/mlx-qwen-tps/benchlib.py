@@ -24,6 +24,32 @@ _SWAP_USED = re.compile(
     r"\bused\s*=\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGT])\b",
     re.IGNORECASE,
 )
+_SIZE_BYTES = re.compile(
+    r"^\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGT])(?:B)?\s*$",
+    re.IGNORECASE,
+)
+_VM_STAT_PAGE_SIZE = re.compile(r"page size of\s+(?P<size>\d+)\s+bytes", re.IGNORECASE)
+_VM_STAT_COUNTER = re.compile(r"^(?P<label>[^:]+):\s*(?P<value>\d+)\.?\s*$")
+
+_VM_STAT_PAGE_FIELDS = (
+    "pages_free",
+    "pages_active",
+    "pages_inactive",
+    "pages_wired",
+    "pages_compressor",
+)
+_VM_STAT_MONOTONIC_FIELDS = (
+    "compressions",
+    "decompressions",
+    "pageins",
+    "pageouts",
+    "swapins",
+    "swapouts",
+)
+_VM_STAT_FIELD_ALIASES = {
+    "pages_wired_down": "pages_wired",
+    "pages_occupied_by_compressor": "pages_compressor",
+}
 
 _BENCHMARK_FIELDS = {
     "prompt_tps": "prompt_tps",
@@ -141,7 +167,10 @@ def parse_free_percent(output: str) -> float:
     match = _FREE_PERCENT.search(output)
     if not match:
         raise ValueError("Could not find a free percentage in memory_pressure output")
-    return float(match.group("percent"))
+    percent = float(match.group("percent"))
+    if not math.isfinite(percent):
+        raise ValueError("free percentage must be finite")
+    return percent
 
 
 def parse_swap_used_bytes(output: str) -> float:
@@ -155,7 +184,120 @@ def parse_swap_used_bytes(output: str) -> float:
         "G": 1024**3,
         "T": 1024**4,
     }
-    return float(match.group("value")) * multipliers[match.group("unit").upper()]
+    used_bytes = float(match.group("value")) * multipliers[match.group("unit").upper()]
+    if not math.isfinite(used_bytes):
+        raise ValueError("used swap must be finite")
+    return used_bytes
+
+
+def parse_size_bytes(value: object) -> float:
+    """Parse a non-negative macOS K/M/G/T size string into bytes."""
+    if not isinstance(value, str):
+        raise ValueError("size must be a K, M, G or T string")
+    match = _SIZE_BYTES.fullmatch(value)
+    if not match:
+        raise ValueError("size must be a non-negative finite K, M, G or T value")
+    number = float(match.group("value"))
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("size must be non-negative and finite")
+    multiplier = {
+        "K": 1024,
+        "M": 1024**2,
+        "G": 1024**3,
+        "T": 1024**4,
+    }[match.group("unit").upper()]
+    size_bytes = number * multiplier
+    if not math.isfinite(size_bytes):
+        raise ValueError("size must be finite")
+    return size_bytes
+
+
+def parse_process_snapshot(output: object) -> dict[str, float | int]:
+    """Parse `ps -o rss=,vsz=,%cpu=` output into JSON-safe process metrics."""
+    if not isinstance(output, str):
+        raise ValueError("process snapshot must be text")
+    fields = output.split()
+    if len(fields) != 3:
+        raise ValueError("process snapshot must contain RSS, VSZ and CPU")
+    rss_text, vsz_text, cpu_text = fields
+    if not rss_text.isdigit() or not vsz_text.isdigit():
+        raise ValueError("process RSS and VSZ must be non-negative KiB integers")
+    try:
+        cpu_percent = float(cpu_text)
+    except ValueError as error:
+        raise ValueError("process CPU must be a finite non-negative number") from error
+    if not math.isfinite(cpu_percent) or cpu_percent < 0:
+        raise ValueError("process CPU must be a finite non-negative number")
+    return {
+        "rss_bytes": int(rss_text) * 1024,
+        "vsz_bytes": int(vsz_text) * 1024,
+        "cpu_percent": cpu_percent,
+    }
+
+
+def _vm_stat_key(label: str) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+    return _VM_STAT_FIELD_ALIASES.get(normalized, normalized)
+
+
+def parse_vm_stat(output: object) -> dict[str, int]:
+    """Parse macOS `vm_stat`, preserving counters and useful page byte values."""
+    if not isinstance(output, str):
+        raise ValueError("vm_stat output must be text")
+    page_size_match = _VM_STAT_PAGE_SIZE.search(output)
+    if not page_size_match:
+        raise ValueError("vm_stat output has no page size")
+    page_size_bytes = int(page_size_match.group("size"))
+    if page_size_bytes <= 0:
+        raise ValueError("vm_stat page size must be positive")
+
+    stats: dict[str, int] = {"page_size_bytes": page_size_bytes}
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("Mach Virtual Memory Statistics:"):
+            continue
+        if ":" not in stripped:
+            continue
+        match = _VM_STAT_COUNTER.fullmatch(stripped)
+        if not match:
+            raise ValueError(f"malformed vm_stat counter: {stripped!r}")
+        key = _vm_stat_key(match.group("label"))
+        if key in stats:
+            raise ValueError(f"duplicate vm_stat counter: {key}")
+        stats[key] = int(match.group("value"))
+
+    for field in _VM_STAT_PAGE_FIELDS:
+        if field in stats:
+            stats[f"{field}_bytes"] = stats[field] * page_size_bytes
+    return stats
+
+
+def _vm_stat_integer(stats: dict[str, int], field: str) -> int:
+    value = stats.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"vm_stat {field} must be a non-negative integer")
+    return value
+
+
+def vm_stat_delta(initial: dict[str, int], final: dict[str, int]) -> dict[str, int]:
+    """Calculate safe deltas between compatible macOS virtual-memory snapshots."""
+    if not isinstance(initial, dict) or not isinstance(final, dict):
+        raise ValueError("vm_stat snapshots must be dictionaries")
+    page_size_bytes = _vm_stat_integer(initial, "page_size_bytes")
+    if page_size_bytes <= 0 or _vm_stat_integer(final, "page_size_bytes") != page_size_bytes:
+        raise ValueError("vm_stat snapshots must share a positive page size")
+
+    delta: dict[str, int] = {}
+    for field in _VM_STAT_PAGE_FIELDS:
+        difference = _vm_stat_integer(final, field) - _vm_stat_integer(initial, field)
+        delta[field] = difference
+        delta[f"{field}_bytes"] = difference * page_size_bytes
+    for field in _VM_STAT_MONOTONIC_FIELDS:
+        difference = _vm_stat_integer(final, field) - _vm_stat_integer(initial, field)
+        if difference < 0:
+            raise ValueError(f"vm_stat {field} cannot decrease")
+        delta[field] = difference
+    return delta
 
 
 def safety_stop_reason(

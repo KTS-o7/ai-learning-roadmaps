@@ -16,7 +16,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from benchlib import (
     GIB,
@@ -24,12 +24,15 @@ from benchlib import (
     build_worker_command,
     parse_benchmark_trials,
     parse_free_percent,
+    parse_process_snapshot,
     parse_quality_payload,
     parse_swap_used_bytes,
+    parse_vm_stat,
     safety_stop_reason,
     validate_preflight,
     validate_revision,
     validate_trial_sequence,
+    vm_stat_delta,
     write_json_exclusive,
 )
 
@@ -58,6 +61,12 @@ ALLOWED_MODEL_REVISIONS = {
 }
 MAX_RUN_SECONDS = 600.0
 LABEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+PRIVATE_TELEMETRY_PATH = re.compile(r"/(?:Users|private|var|tmp)(?:/[^\s'\"]*)*")
+TELEMETRY_UUID = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+TELEMETRY_SERIAL = re.compile(r"(?im)^(.*\bserial(?: number)?\s*[:=]\s*)\S+.*$")
 
 
 def checked_output(command: list[str]) -> str:
@@ -220,18 +229,92 @@ def _stop_child(process: subprocess.Popen[str]) -> str:
     return output
 
 
+def _record_telemetry_error(errors: list[str], name: str, error: Exception) -> None:
+    """Record a stable failure category without retaining command output or paths."""
+    errors.append(f"{name}: {type(error).__name__}")
+
+
+def safe_telemetry_text(text: str) -> str:
+    """Retain diagnostic text while excluding common private identifiers and paths."""
+    text = PRIVATE_TELEMETRY_PATH.sub("<redacted-path>", text)
+    text = TELEMETRY_UUID.sub("<redacted-uuid>", text)
+    return TELEMETRY_SERIAL.sub(r"\1<redacted>", text)
+
+
+def _capture_host_boundary(errors: list[str]) -> dict[str, Any]:
+    """Collect one optional, read-only host snapshot without affecting safety."""
+    snapshot: dict[str, Any] = {
+        "vm_stat": None,
+        "thermal": None,
+        "power": None,
+    }
+    for name, command, parser in (
+        ("vm_stat", ["vm_stat"], parse_vm_stat),
+        ("thermal", ["pmset", "-g", "therm"], safe_telemetry_text),
+        ("power", ["pmset", "-g", "batt"], safe_telemetry_text),
+    ):
+        try:
+            snapshot[name] = parser(checked_output(command))
+        except Exception as error:
+            _record_telemetry_error(errors, name, error)
+    return snapshot
+
+
+def _capture_process_sample(
+    process: subprocess.Popen[str], telemetry: dict[str, Any]
+) -> None:
+    """Sample an optional child process metric without changing supervision."""
+    try:
+        sample = parse_process_snapshot(
+            checked_output(
+                ["ps", "-o", "rss=,vsz=,%cpu=", "-p", str(process.pid)]
+            )
+        )
+    except Exception as error:
+        _record_telemetry_error(telemetry["telemetry_errors"], "process", error)
+        return
+    telemetry["sample_count"] += 1
+    for maximum, field in (
+        ("max_rss_bytes", "rss_bytes"),
+        ("max_vsz_bytes", "vsz_bytes"),
+        ("max_cpu_percent", "cpu_percent"),
+    ):
+        current = telemetry[maximum]
+        telemetry[maximum] = sample[field] if current is None else max(current, sample[field])
+
+
 def supervise(
     command: list[str],
     initial_swap_bytes: float,
     *,
     max_seconds: float,
     poll_seconds: float = 2.0,
-) -> tuple[str, dict[str, float]]:
+    capture_host_metrics: bool = False,
+) -> tuple[str, dict[str, Any]]:
     if not 0 < max_seconds <= MAX_RUN_SECONDS or poll_seconds <= 0:
         raise ValueError(
             f"max_seconds must be between 0 and {MAX_RUN_SECONDS:g}; "
             "poll_seconds must be positive"
         )
+    host_telemetry: dict[str, Any] | None = None
+    if capture_host_metrics:
+        telemetry_errors: list[str] = []
+        initial_host = _capture_host_boundary(telemetry_errors)
+        host_telemetry = {
+            "initial_vm_stat": initial_host["vm_stat"],
+            "final_vm_stat": None,
+            "vm_stat_delta": None,
+            "initial_thermal": initial_host["thermal"],
+            "final_thermal": None,
+            "initial_power": initial_host["power"],
+            "final_power": None,
+            "max_rss_bytes": None,
+            "max_vsz_bytes": None,
+            "max_cpu_percent": None,
+            "sample_count": 0,
+            "telemetry_errors": telemetry_errors,
+        }
+
     environment = os.environ.copy()
     environment["HF_HOME"] = str(MODEL_CACHE)
     process = subprocess.Popen(
@@ -260,6 +343,8 @@ def supervise(
                 output, _ = process.communicate(timeout=min(poll_seconds, remaining))
                 break
             except subprocess.TimeoutExpired:
+                if host_telemetry is not None:
+                    _capture_process_sample(process, host_telemetry)
                 try:
                     free_percent, swap_used_bytes = safety_snapshot()
                 except Exception as error:
@@ -280,6 +365,22 @@ def supervise(
                         f"benchmark stopped for safety: {reason}\n{output}"
                     )
 
+        if host_telemetry is not None:
+            _capture_process_sample(process, host_telemetry)
+            final_host = _capture_host_boundary(host_telemetry["telemetry_errors"])
+            host_telemetry["final_vm_stat"] = final_host["vm_stat"]
+            host_telemetry["final_thermal"] = final_host["thermal"]
+            host_telemetry["final_power"] = final_host["power"]
+            if initial_host["vm_stat"] is not None and final_host["vm_stat"] is not None:
+                try:
+                    host_telemetry["vm_stat_delta"] = vm_stat_delta(
+                        initial_host["vm_stat"], final_host["vm_stat"]
+                    )
+                except Exception as error:
+                    _record_telemetry_error(
+                        host_telemetry["telemetry_errors"], "vm_stat_delta", error
+                    )
+
         final_free_percent, final_swap_bytes = safety_snapshot()
         minimum_free_percent = min(minimum_free_percent, final_free_percent)
         maximum_swap_bytes = max(maximum_swap_bytes, final_swap_bytes)
@@ -291,7 +392,7 @@ def supervise(
         if process.poll() is None:
             _stop_child(process)
         raise
-    return output, {
+    safety: dict[str, Any] = {
         "initial_swap_bytes": initial_swap_bytes,
         "maximum_swap_bytes": maximum_swap_bytes,
         "swap_growth_bytes": maximum_swap_bytes - initial_swap_bytes,
@@ -301,6 +402,9 @@ def supervise(
         "mlx_memory_guideline_bytes": float(10 * GIB),
         "maximum_run_seconds": float(max_seconds),
     }
+    if host_telemetry is not None:
+        safety["host_telemetry"] = host_telemetry
+    return output, safety
 
 
 def public_command(

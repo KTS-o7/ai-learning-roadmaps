@@ -17,14 +17,18 @@ from benchlib import (  # noqa: E402
     load_quality_prompts,
     parse_benchmark_trials,
     parse_free_percent,
+    parse_process_snapshot,
     parse_quality_payload,
+    parse_size_bytes,
     parse_swap_used_bytes,
+    parse_vm_stat,
     percent_change,
     safety_stop_reason,
     summarize_trials,
     validate_revision,
     validate_preflight,
     validate_trial_sequence,
+    vm_stat_delta,
     write_json_exclusive,
 )
 import bench  # noqa: E402
@@ -37,6 +41,22 @@ Trial 1:  prompt_tps=1234.500, generation_tps=88.250, peak_memory=2.750, total_t
 Trial 2:  prompt_tps=1200.000, generation_tps=90.000, peak_memory=2.800, total_time=2.000
 Trial 3:  prompt_tps=1250.000, generation_tps=87.000, peak_memory=2.700, total_time=2.200
 Averages: prompt_tps=1228.167, generation_tps=88.417, peak_memory=2.750
+"""
+
+VM_STAT_OUTPUT = """\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100.
+Pages active:                             200.
+Pages inactive:                           300.
+Pages wired down:                         400.
+Pages occupied by compressor:             500.
+Compressions:                             600.
+Decompressions:                           700.
+Pageins:                                  800.
+Pageouts:                                 900.
+Swapins:                                  1000.
+Swapouts:                                 1100.
+Translation faults:                       1200.
 """
 
 
@@ -149,6 +169,100 @@ class SafetyTests(unittest.TestCase):
         )
 
         self.assertIsNone(reason)
+
+
+class TelemetryParserTests(unittest.TestCase):
+    def test_redacts_private_telemetry_text(self):
+        text = (
+            "Serial Number: C02TEST12345\n"
+            "path=/Users/alice/private-file\n"
+            "id=123e4567-e89b-12d3-a456-426614174000"
+        )
+
+        redacted = bench.safe_telemetry_text(text)
+
+        self.assertNotIn("C02TEST12345", redacted)
+        self.assertNotIn("/Users/alice", redacted)
+        self.assertNotIn("123e4567-e89b-12d3-a456-426614174000", redacted)
+
+    def test_parses_macos_size_units_to_bytes(self):
+        self.assertEqual(parse_size_bytes("1.5K"), 1536.0)
+        self.assertEqual(parse_size_bytes("2M"), 2 * 1024**2)
+        self.assertEqual(parse_size_bytes("3.25G"), 3.25 * 1024**3)
+        self.assertEqual(parse_size_bytes("4T"), 4 * 1024**4)
+
+    def test_rejects_invalid_macos_sizes(self):
+        for value in ("", "-1G", "nanG", "infM", "1P", True, None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    parse_size_bytes(value)
+
+    def test_parses_process_snapshot_in_bytes(self):
+        snapshot = parse_process_snapshot("  1234  5678  12.5 ")
+
+        self.assertEqual(snapshot["rss_bytes"], 1234 * 1024)
+        self.assertEqual(snapshot["vsz_bytes"], 5678 * 1024)
+        self.assertEqual(snapshot["cpu_percent"], 12.5)
+
+    def test_rejects_malformed_or_non_finite_process_snapshot(self):
+        for output in ("", "1 2", "-1 2 3", "1 2 -3", "1 2 nan", "1 2 inf"):
+            with self.subTest(output=output):
+                with self.assertRaises(ValueError):
+                    parse_process_snapshot(output)
+
+    def test_parses_vm_stat_raw_counters_and_byte_values(self):
+        stats = parse_vm_stat(VM_STAT_OUTPUT)
+
+        self.assertEqual(stats["page_size_bytes"], 16384)
+        self.assertEqual(stats["pages_free"], 100)
+        self.assertEqual(stats["pages_wired"], 400)
+        self.assertEqual(stats["pages_compressor"], 500)
+        self.assertEqual(stats["translation_faults"], 1200)
+        self.assertEqual(stats["pages_active_bytes"], 200 * 16384)
+        self.assertEqual(stats["pages_compressor_bytes"], 500 * 16384)
+
+    def test_rejects_malformed_vm_stat_and_invalid_deltas(self):
+        for output in (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: -1.\n",
+            "Pages free: 1.\n",
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: nope.\n",
+        ):
+            with self.subTest(output=output):
+                with self.assertRaises(ValueError):
+                    parse_vm_stat(output)
+
+        initial = parse_vm_stat(VM_STAT_OUTPUT)
+        invalid_page_size = {**initial, "page_size_bytes": True}
+        with self.assertRaises(ValueError):
+            vm_stat_delta(invalid_page_size, initial)
+        with self.assertRaises(ValueError):
+            vm_stat_delta(initial, {**initial, "page_size_bytes": 4096})
+        with self.assertRaises(ValueError):
+            vm_stat_delta(initial, {**initial, "compressions": 1})
+
+    def test_computes_vm_stat_deltas_with_signed_page_counts(self):
+        initial = parse_vm_stat(VM_STAT_OUTPUT)
+        final = {
+            **initial,
+            "pages_free": 75,
+            "pages_active": 250,
+            "pages_inactive": 275,
+            "pages_wired": 410,
+            "pages_compressor": 550,
+            "compressions": 650,
+            "decompressions": 720,
+            "pageins": 805,
+            "pageouts": 902,
+            "swapins": 1003,
+            "swapouts": 1104,
+        }
+        delta = vm_stat_delta(initial, final)
+
+        self.assertEqual(delta["pages_free"], -25)
+        self.assertEqual(delta["pages_active"], 50)
+        self.assertEqual(delta["pages_compressor_bytes"], 50 * 16384)
+        self.assertEqual(delta["compressions"], 50)
+        self.assertEqual(delta["swapouts"], 4)
 
 
 class RunnerContractTests(unittest.TestCase):
@@ -312,6 +426,122 @@ class RunnerContractTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_default_supervision_keeps_the_existing_safety_shape_and_skips_telemetry(self):
+        with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+            with mock.patch.object(
+                bench,
+                "checked_output",
+                side_effect=AssertionError("optional telemetry must not run"),
+            ):
+                _, safety = bench.supervise(
+                    [sys.executable, "-c", "pass"],
+                    initial_swap_bytes=0,
+                    max_seconds=1,
+                    poll_seconds=0.01,
+                )
+
+        self.assertEqual(
+            set(safety),
+            {
+                "initial_swap_bytes",
+                "maximum_swap_bytes",
+                "swap_growth_bytes",
+                "minimum_free_percent",
+                "memory_floor_percent",
+                "swap_growth_limit_bytes",
+                "mlx_memory_guideline_bytes",
+                "maximum_run_seconds",
+            },
+        )
+
+    def test_optional_telemetry_captures_process_maxima_and_host_boundaries(self):
+        process_samples = iter(("10 20 1.5", "30 40 2.5", "20 35 2.0"))
+
+        def telemetry_output(command):
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command == ["pmset", "-g", "therm"]:
+                return "Thermal warning: 0"
+            if command == ["pmset", "-g", "batt"]:
+                return "Now drawing from 'Battery Power'"
+            if command[:4] == ["ps", "-o", "rss=,vsz=,%cpu=", "-p"]:
+                return next(process_samples, "20 35 2.0")
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+            with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                _, safety = bench.supervise(
+                    [sys.executable, "-c", "import time; time.sleep(0.08)"],
+                    initial_swap_bytes=0,
+                    max_seconds=1,
+                    poll_seconds=0.01,
+                    capture_host_metrics=True,
+                )
+
+        telemetry = safety["host_telemetry"]
+        self.assertEqual(telemetry["initial_vm_stat"]["pages_free"], 100)
+        self.assertEqual(telemetry["final_vm_stat"]["pages_free"], 100)
+        self.assertEqual(telemetry["vm_stat_delta"]["compressions"], 0)
+        self.assertEqual(telemetry["initial_thermal"], "Thermal warning: 0")
+        self.assertEqual(telemetry["final_power"], "Now drawing from 'Battery Power'")
+        self.assertEqual(telemetry["max_rss_bytes"], 30 * 1024)
+        self.assertEqual(telemetry["max_vsz_bytes"], 40 * 1024)
+        self.assertEqual(telemetry["max_cpu_percent"], 2.5)
+        self.assertGreaterEqual(telemetry["sample_count"], 1)
+        self.assertEqual(telemetry["telemetry_errors"], [])
+
+    def test_optional_telemetry_records_failures_without_changing_safety_monitoring(self):
+        def telemetry_output(command):
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command == ["pmset", "-g", "therm"]:
+                raise subprocess.CalledProcessError(1, command, stderr="private path")
+            if command == ["pmset", "-g", "batt"]:
+                return "Battery state"
+            if command[:4] == ["ps", "-o", "rss=,vsz=,%cpu=", "-p"]:
+                return "not a snapshot"
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+            with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                _, safety = bench.supervise(
+                    [sys.executable, "-c", "import time; time.sleep(0.04)"],
+                    initial_swap_bytes=0,
+                    max_seconds=1,
+                    poll_seconds=0.01,
+                    capture_host_metrics=True,
+                )
+
+        telemetry = safety["host_telemetry"]
+        self.assertIsNone(telemetry["initial_thermal"])
+        self.assertGreaterEqual(len(telemetry["telemetry_errors"]), 2)
+        self.assertTrue(all("private path" not in error for error in telemetry["telemetry_errors"]))
+
+    def test_optional_telemetry_attempts_a_final_process_sample_for_quick_child(self):
+        commands: list[list[str]] = []
+
+        def telemetry_output(command):
+            commands.append(command)
+            if command == ["vm_stat"]:
+                return VM_STAT_OUTPUT
+            if command[:2] == ["pmset", "-g"]:
+                return "state"
+            if command[:4] == ["ps", "-o", "rss=,vsz=,%cpu=", "-p"]:
+                return "5 6 7"
+            raise AssertionError(f"unexpected telemetry command: {command}")
+
+        with mock.patch.object(bench, "safety_snapshot", return_value=(50.0, 0.0)):
+            with mock.patch.object(bench, "checked_output", side_effect=telemetry_output):
+                _, safety = bench.supervise(
+                    [sys.executable, "-c", "pass"],
+                    initial_swap_bytes=0,
+                    max_seconds=1,
+                    capture_host_metrics=True,
+                )
+
+        self.assertEqual(safety["host_telemetry"]["sample_count"], 1)
+        self.assertTrue(any(command[0] == "ps" for command in commands))
+
     def test_rejects_a_timeout_above_the_safety_cap(self):
         with self.assertRaisesRegex(ValueError, "between 0 and 600"):
             bench.supervise(
