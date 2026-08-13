@@ -189,6 +189,25 @@ class CaseValidationTests(unittest.TestCase):
         invalid_call_count[tool_index]["must_call"] = False
         invalid_call_count[tool_index]["no_call_checks"] = {"exact_text": "no tool"}
         variants.append((invalid_call_count, "24 must-call"))
+        empty_instruction = [*cases]
+        instruction_index = next(index for index, case in enumerate(empty_instruction) if case["track"] == "instruction_faithfulness")
+        empty_instruction[instruction_index] = json.loads(json.dumps(empty_instruction[instruction_index]))
+        empty_instruction[instruction_index]["checks"] = {}
+        variants.append((empty_instruction, "checks cannot be empty"))
+        invalid_instruction = [*cases]
+        invalid_instruction[instruction_index] = json.loads(json.dumps(invalid_instruction[instruction_index]))
+        invalid_instruction[instruction_index]["checks"] = {"line_count": "three"}
+        variants.append((invalid_instruction, "line_count"))
+        empty_no_call = [*cases]
+        no_call_index = next(index for index, case in enumerate(empty_no_call) if case["track"] == "tool_calling" and not case["must_call"])
+        empty_no_call[no_call_index] = json.loads(json.dumps(empty_no_call[no_call_index]))
+        empty_no_call[no_call_index]["no_call_checks"] = {}
+        variants.append((empty_no_call, "no_call_checks cannot be empty"))
+        empty_final = [*cases]
+        tool_index = next(index for index, case in enumerate(empty_final) if case["track"] == "tool_calling")
+        empty_final[tool_index] = json.loads(json.dumps(empty_final[tool_index]))
+        empty_final[tool_index]["final_checks"] = {}
+        variants.append((empty_final, "final_checks cannot be empty"))
         for bundle, message in variants:
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
@@ -243,6 +262,10 @@ class InstructionScoringTests(unittest.TestCase):
         self.assertLess(failed["passed"], failed["total"])
         self.assertIn("forbidden_substrings", failed["failure_codes"])
 
+    def test_rejects_empty_instruction_contracts(self):
+        with self.assertRaisesRegex(ValueError, "checks cannot be empty"):
+            score_instruction({}, "anything")
+
 
 class ToolScoringTests(unittest.TestCase):
     def test_scores_calls_arguments_and_grounded_answer(self):
@@ -293,6 +316,13 @@ class ToolScoringTests(unittest.TestCase):
         self.assertFalse(failed["strict_pass"])
         self.assertIn("unexpected_tool_call", failed["failure_codes"])
 
+    def test_requires_final_checks_for_a_tool_workflow(self):
+        case = tool_case()
+        case.pop("final_checks")
+        score = score_tool(case, {"name": "get_weather", "arguments": {"location": "Pune"}}, "The weather is clear.")
+        self.assertFalse(score["strict_pass"])
+        self.assertIn("missing_final_checks", score["failure_codes"])
+
 
 class HelperTests(unittest.TestCase):
     def test_feedback_has_codes_but_never_gold_values(self):
@@ -312,9 +342,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(stats["mean"], 2.5)
         self.assertEqual(stats["median"], 2.5)
         self.assertEqual(stats["p90"], 3.7)
-        payload = {"cases": [
-            {"track": "structured_output", "raw_score": {"strict_pass": True}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 1.0},
-            {"track": "structured_output", "raw_score": {"strict_pass": False}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 3.0},
+        payload = {"schema_version": 1, "cases": [
+            {"id": "one", "track": "structured_output", "raw_score": {"strict_pass": True}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 1.0},
+            {"id": "two", "track": "structured_output", "raw_score": {"strict_pass": False}, "guarded_score": {"strict_pass": True}, "elapsed_seconds": 3.0},
         ]}
         summary = summarize_evaluation(payload)
         self.assertEqual(summary["overall"]["raw"]["passed"], 1)
@@ -325,6 +355,25 @@ class HelperTests(unittest.TestCase):
             path.write_bytes(b'{"id":"one"}\n')
             self.assertEqual(sha256_file(path), hashlib.sha256(path.read_bytes()).hexdigest())
             self.assertEqual(load_cases(path), [{"id": "one"}])
+
+    def test_rejects_corrupted_aggregate_inputs_and_boolean_numbers(self):
+        invalid_payload = {"schema_version": 1, "cases": [
+            {"id": "one", "track": "structured_output", "raw_score": {"strict_pass": "false"}, "guarded_score": {"strict_pass": True}},
+        ]}
+        with self.assertRaisesRegex(ValueError, "strict_pass"):
+            summarize_evaluation(invalid_payload)
+        wrong_version_type = {**invalid_payload, "schema_version": True}
+        wrong_version_type["cases"] = [{**invalid_payload["cases"][0], "raw_score": {"strict_pass": False}}]
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            summarize_evaluation(wrong_version_type)
+        for passed, total in ((True, 2), (1, False), (1, 0)):
+            with self.subTest(passed=passed, total=total):
+                with self.assertRaises(ValueError):
+                    wilson_interval(passed, total)
+        with self.assertRaises(ValueError):
+            wilson_interval(1, 2, z=True)
+        with self.assertRaises(ValueError):
+            describe([True, 2])
 
     def test_envelope_and_payload_parsers_are_strict(self):
         self.assertEqual(extract_tool_envelope("<tool_call>{\"x\":1}</tool_call>"), '{"x":1}')
@@ -446,6 +495,12 @@ class CaseBuilderTests(unittest.TestCase):
                 write_cases_exclusive(output)
             output.write_bytes(output.read_bytes() + b" ")
             self.assertFalse(check_cases(output))
+
+    def test_builder_deep_copies_each_offered_tool_declaration(self):
+        from build_tool_eval_cases import build_cases  # noqa: E402
+
+        tools = [tool for case in build_cases() if case["track"] == "tool_calling" for tool in case["tools"]]
+        self.assertEqual(len({id(tool) for tool in tools}), len(tools))
 
     def test_fillers_are_inert_synthetic_reference_records(self):
         fillers = json.loads((EXPERIMENT_DIR / "tool_eval_fillers.json").read_text(encoding="utf-8"))

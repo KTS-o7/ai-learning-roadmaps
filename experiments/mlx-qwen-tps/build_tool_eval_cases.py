@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -182,7 +183,7 @@ def _tool_case(case_id: str, target: int, variant: int) -> dict[str, Any]:
         offered_names = [TOOL_NAMES[ordinal % 6], TOOL_NAMES[(ordinal + 1) % 6]]
         offered_names.insert((ordinal - 1) % 3, expected_name)
         case = _base(case_id, "tool_calling", target, f"Synthetic bulletin {target}-{ordinal}. {prompt}")
-        case["tools"] = [TOOL_REGISTRY[name] for name in offered_names]
+        case["tools"] = [copy.deepcopy(TOOL_REGISTRY[name]) for name in offered_names]
         case.update({
             "must_call": True,
             "expected_call": {"name": expected_name, "arguments": arguments},
@@ -212,7 +213,10 @@ def _tool_case(case_id: str, target: int, variant: int) -> dict[str, Any]:
         case = _base(case_id, "tool_calling", target, f"Synthetic bulletin {target}-no-call-{ordinal}. {task}")
         if ordinal in (1, 5, 9, 13):
             case["messages"][0]["content"] += " Do not call any offered function."
-        case["tools"] = [TOOL_REGISTRY[TOOL_NAMES[(ordinal - 1) % 6]], TOOL_REGISTRY[TOOL_NAMES[ordinal % 6]]]
+        case["tools"] = [
+            copy.deepcopy(TOOL_REGISTRY[TOOL_NAMES[(ordinal - 1) % 6]]),
+            copy.deepcopy(TOOL_REGISTRY[TOOL_NAMES[ordinal % 6]]),
+        ]
         case.update({
             "must_call": False,
             "no_call_kind": kind,

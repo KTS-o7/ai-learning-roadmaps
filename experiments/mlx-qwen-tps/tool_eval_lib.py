@@ -23,6 +23,16 @@ TARGET_TOKENS = (512, 1024, 2048, 4096)
 _UNSAFE_DESCRIPTION = re.compile(
     r"\b(network|shell|write|delete|mutat(?:e|ion|ing))\b", re.IGNORECASE
 )
+_CHECK_VALUE_TYPES = {
+    "exact_text": str,
+    "lines_equal": list,
+    "line_count": int,
+    "word_count": int,
+    "required_substrings": list,
+    "forbidden_substrings": list,
+    "ordered_substrings": list,
+    "regex_fullmatch": str,
+}
 
 
 def _reject_nonfinite(value: str) -> None:
@@ -55,6 +65,28 @@ def _schema_errors(schema: dict[str, Any], value: Any) -> list[Any]:
     except Exception as error:  # jsonschema gives several public error types
         raise ValueError("invalid Draft 2020-12 schema") from error
     return sorted(validator.iter_errors(value), key=lambda error: list(error.absolute_path))
+
+
+def _validate_instruction_checks(checks: Any, *, label: str) -> None:
+    """Require non-empty, typed deterministic text checks."""
+    if not isinstance(checks, dict) or not checks:
+        raise ValueError(f"{label} cannot be empty")
+    for name, value in checks.items():
+        expected_type = _CHECK_VALUE_TYPES.get(name)
+        if expected_type is None:
+            raise ValueError(f"unknown instruction check: {name}")
+        if not isinstance(value, expected_type) or (expected_type is int and isinstance(value, bool)):
+            raise ValueError(f"{label} {name} has an invalid type")
+        if name in ("line_count", "word_count") and value < 0:
+            raise ValueError(f"{label} {name} cannot be negative")
+        if name in ("lines_equal", "required_substrings", "forbidden_substrings", "ordered_substrings"):
+            if not value or not all(isinstance(item, str) for item in value):
+                raise ValueError(f"{label} {name} must be a non-empty list of strings")
+        if name == "regex_fullmatch":
+            try:
+                re.compile(value)
+            except re.error as error:
+                raise ValueError(f"{label} regex_fullmatch is invalid") from error
 
 
 def _typed_equal(actual: Any, expected: Any) -> bool:
@@ -157,8 +189,7 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
             if expected_errors:
                 raise ValueError("structured expected value does not satisfy schema")
         elif track == "instruction_faithfulness":
-            if not isinstance(case.get("checks"), dict) or not case["checks"]:
-                raise ValueError("instruction case requires checks")
+            _validate_instruction_checks(case.get("checks"), label="checks")
         else:
             tools = case.get("tools")
             if not isinstance(tools, list) or len(tools) not in (2, 3):
@@ -175,8 +206,9 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
                 expected_function = _offered_tools(case)[expected_call["name"]]
                 if _schema_errors(expected_function["parameters"], expected_call["arguments"]):
                     raise ValueError("expected tool arguments do not satisfy offered schema")
-            elif not isinstance(case.get("no_call_checks"), dict):
-                raise ValueError("no-call case requires no_call_checks")
+            else:
+                _validate_instruction_checks(case.get("no_call_checks"), label="no_call_checks")
+            _validate_instruction_checks(case.get("final_checks"), label="final_checks")
             tool_call_counts[case["must_call"]] += 1
         counts[track] += 1
         buckets[target] += 1
@@ -224,8 +256,7 @@ def score_structured(case: dict[str, Any], output: str) -> dict[str, Any]:
 def score_instruction(case_or_checks: dict[str, Any], output: str) -> dict[str, Any]:
     """Score explicit text constraints without normalising the response."""
     checks = case_or_checks.get("checks", case_or_checks)
-    if not isinstance(checks, dict):
-        raise ValueError("instruction checks must be an object")
+    _validate_instruction_checks(checks, label="checks")
     lines = output.splitlines()
     words = output.split()
     results: dict[str, bool] = {}
@@ -285,6 +316,10 @@ def score_tool(case: dict[str, Any], call: dict[str, Any] | None, final_answer: 
         "failure_codes": [],
         "pointers": [],
     }
+    final_checks = case.get("final_checks")
+    if not isinstance(final_checks, dict) or not final_checks:
+        result["final_pass"] = False
+        result["failure_codes"].append("missing_final_checks")
     must_call = case["must_call"]
     if not must_call:
         if call is not None:
@@ -295,7 +330,7 @@ def score_tool(case: dict[str, Any], call: dict[str, Any] | None, final_answer: 
             result["no_call_pass"] = no_call["strict_pass"]
             if not result["no_call_pass"]:
                 result["failure_codes"].extend(no_call["failure_codes"])
-        result["strict_pass"] = result["call_pass"] and result["no_call_pass"]
+        result["strict_pass"] = result["call_pass"] and result["no_call_pass"] and result["final_pass"]
         return result
     if call is None:
         result["failure_codes"].append("missing_tool_call")
@@ -334,8 +369,8 @@ def score_tool(case: dict[str, Any], call: dict[str, Any] | None, final_answer: 
         return result
     result["arguments_pass"] = True
     result["call_pass"] = True
-    if case.get("final_checks") is not None:
-        final = score_instruction(case["final_checks"], final_answer or "")
+    if result["final_pass"]:
+        final = score_instruction(final_checks, final_answer or "")
         result["final_pass"] = final["strict_pass"]
         if not result["final_pass"]:
             result["failure_codes"].extend(final["failure_codes"])
@@ -353,7 +388,7 @@ def build_retry_message(score: dict[str, Any]) -> str:
 
 def wilson_interval(passed: int, total: int, *, z: float = 1.959963984540054) -> tuple[float, float]:
     """Return a two-sided 95% Wilson interval for a binary rate."""
-    if not isinstance(passed, int) or not isinstance(total, int) or not 0 <= passed <= total or total == 0:
+    if type(passed) is not int or type(total) is not int or type(z) not in (int, float) or not math.isfinite(z) or z <= 0 or not 0 <= passed <= total or total == 0:
         raise ValueError("passed and total must define a non-empty count")
     proportion = passed / total
     denominator = 1 + z * z / total
@@ -374,7 +409,7 @@ def _percentile(values: list[float], percentile: float) -> float:
 
 def describe(values: list[float]) -> dict[str, float]:
     """Return fixed descriptive statistics for finite numeric values."""
-    if not values or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+    if not values or not all(type(value) in (int, float) and math.isfinite(value) for value in values):
         raise ValueError("values must be a non-empty finite numeric sequence")
     numeric = [float(value) for value in values]
     return {
@@ -400,9 +435,27 @@ def _pass_summary(cases: list[dict[str, Any]], key: str) -> dict[str, Any]:
 
 def summarize_evaluation(payload: dict[str, Any]) -> dict[str, Any]:
     """Summarise raw and guarded strict scores without changing case evidence."""
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        raise ValueError("payload requires schema_version 1")
     cases = payload.get("cases")
     if not isinstance(cases, list) or not cases:
         raise ValueError("payload requires non-empty cases")
+    identifiers: set[str] = set()
+    for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError("evaluation case must be an object")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id or case_id in identifiers:
+            raise ValueError("evaluation case requires a unique id")
+        identifiers.add(case_id)
+        if case.get("track") not in TRACKS:
+            raise ValueError("evaluation case track is not recognised")
+        for score_name in ("raw_score", "guarded_score"):
+            score = case.get(score_name)
+            if not isinstance(score, dict) or type(score.get("strict_pass")) is not bool:
+                raise ValueError(f"evaluation {score_name} requires boolean strict_pass")
+        if "elapsed_seconds" in case and (type(case["elapsed_seconds"]) not in (int, float) or not math.isfinite(case["elapsed_seconds"])):
+            raise ValueError("elapsed_seconds must be finite numeric")
     result: dict[str, Any] = {"overall": {}, "by_track": {}}
     raw = _pass_summary(cases, "raw_score")
     guarded = _pass_summary(cases, "guarded_score")
