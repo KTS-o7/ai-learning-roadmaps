@@ -120,6 +120,7 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
     counts: Counter[str] = Counter()
     buckets: Counter[int] = Counter()
     cross_counts: Counter[tuple[str, int]] = Counter()
+    tool_call_counts: Counter[bool] = Counter()
     for case in cases:
         if not isinstance(case, dict):
             raise ValueError("case must be an object")
@@ -152,7 +153,9 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
                 raise ValueError("structured case requires schema and expected value")
             if case["schema"].get("$schema") != "https://json-schema.org/draft/2020-12/schema":
                 raise ValueError("structured schema must use Draft 2020-12")
-            _schema_errors(case["schema"], case["expected"])
+            expected_errors = _schema_errors(case["schema"], case["expected"])
+            if expected_errors:
+                raise ValueError("structured expected value does not satisfy schema")
         elif track == "instruction_faithfulness":
             if not isinstance(case.get("checks"), dict) or not case["checks"]:
                 raise ValueError("instruction case requires checks")
@@ -169,8 +172,12 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
                 expected_call = case.get("expected_call")
                 if not isinstance(expected_call, dict) or expected_call.get("name") not in names or not isinstance(expected_call.get("arguments"), dict):
                     raise ValueError("must-call case requires an offered expected_call")
+                expected_function = _offered_tools(case)[expected_call["name"]]
+                if _schema_errors(expected_function["parameters"], expected_call["arguments"]):
+                    raise ValueError("expected tool arguments do not satisfy offered schema")
             elif not isinstance(case.get("no_call_checks"), dict):
                 raise ValueError("no-call case requires no_call_checks")
+            tool_call_counts[case["must_call"]] += 1
         counts[track] += 1
         buckets[target] += 1
         cross_counts[(track, target)] += 1
@@ -180,6 +187,8 @@ def validate_case_bundle(cases: list[dict[str, Any]], *, expected_count: int = 1
         raise ValueError("each target_tokens bucket must contain 30 cases")
     if any(cross_counts[(track, target)] != 10 for track in TRACKS for target in TARGET_TOKENS):
         raise ValueError("each track and target_tokens bucket must contain 10 cases")
+    if tool_call_counts != Counter({True: 24, False: 16}):
+        raise ValueError("tool cases must contain exactly 24 must-call and 16 no-call cases")
 
 
 def score_structured(case: dict[str, Any], output: str) -> dict[str, Any]:

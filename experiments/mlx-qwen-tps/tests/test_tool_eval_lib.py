@@ -172,6 +172,22 @@ class CaseValidationTests(unittest.TestCase):
         invalid_schema[0] = json.loads(json.dumps(invalid_schema[0]))
         invalid_schema[0]["schema"]["type"] = "not-a-json-schema-type"
         variants.append((invalid_schema, "Draft 2020-12"))
+        invalid_expected = [*cases]
+        invalid_expected[0] = json.loads(json.dumps(invalid_expected[0]))
+        invalid_expected[0]["expected"]["count"] = -1
+        variants.append((invalid_expected, "expected value does not satisfy"))
+        invalid_arguments = [*cases]
+        tool_index = next(index for index, case in enumerate(invalid_arguments) if case["track"] == "tool_calling" and case["must_call"])
+        invalid_arguments[tool_index] = json.loads(json.dumps(invalid_arguments[tool_index]))
+        invalid_arguments[tool_index]["expected_call"]["arguments"] = {"location": 7}
+        variants.append((invalid_arguments, "expected tool arguments do not satisfy"))
+        invalid_call_count = [*cases]
+        tool_index = next(index for index, case in enumerate(invalid_call_count) if case["track"] == "tool_calling" and case["must_call"])
+        invalid_call_count[tool_index] = json.loads(json.dumps(invalid_call_count[tool_index]))
+        invalid_call_count[tool_index].pop("expected_call")
+        invalid_call_count[tool_index]["must_call"] = False
+        invalid_call_count[tool_index]["no_call_checks"] = {"exact_text": "no tool"}
+        variants.append((invalid_call_count, "24 must-call"))
         for bundle, message in variants:
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
@@ -335,6 +351,33 @@ class CaseBuilderTests(unittest.TestCase):
         self.assertEqual(sum(case["track"] == "tool_calling" and case["must_call"] for case in cases), 24)
         self.assertEqual(sum(case["track"] == "tool_calling" and not case["must_call"] for case in cases), 16)
         self.assertEqual(canonical_jsonl_bytes(cases), canonical_jsonl_bytes(build_cases()))
+
+    def test_prompts_state_the_facts_and_constraints_that_they_score(self):
+        from build_tool_eval_cases import build_cases  # noqa: E402
+
+        cases = build_cases()
+        prompts_by_track: dict[str, list[str]] = {}
+        for case in cases:
+            prompt = case["messages"][0]["content"]
+            prompts_by_track.setdefault(case["track"], []).append(prompt)
+            if case["track"] == "structured_output":
+                self.assertIn(json.dumps(case["expected"], sort_keys=True), prompt)
+                self.assertIn("JSON object", prompt)
+                self.assertIn("keys and types", prompt)
+            elif case["track"] == "instruction_faithfulness":
+                self.assertIn("Reply", prompt)
+                self.assertTrue(any(word in prompt.lower() for word in ("exactly", "lines", "words", "include", "order", "regular expression", "source")))
+            elif case["must_call"]:
+                self.assertIn(case["expected_call"]["name"], prompt)
+                for value in case["expected_call"]["arguments"].values():
+                    self.assertIn(str(value).lower(), prompt.lower())
+            else:
+                self.assertIn("Do not use a tool", prompt)
+                for required in case["no_call_checks"]["required_substrings"]:
+                    self.assertIn(required, prompt)
+        for track, prompts in prompts_by_track.items():
+            with self.subTest(track=track):
+                self.assertEqual(len(prompts), len(set(prompts)))
 
     def test_builder_writes_once_and_checks_exact_committed_bytes(self):
         from build_tool_eval_cases import check_cases, write_cases_exclusive  # noqa: E402

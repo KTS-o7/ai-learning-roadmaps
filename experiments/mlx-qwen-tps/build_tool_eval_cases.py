@@ -88,7 +88,13 @@ def _structured(case_id: str, target: int, index: int) -> dict[str, Any]:
         ({"type": "object", "additionalProperties": False, "required": ["level"], "properties": {"level": {"type": "integer", "multipleOf": 2}}}, {"level": 8}),
     ]
     schema, expected = fixtures[index]
-    case = _base(case_id, "structured_output", target, "Return only the requested JSON record.")
+    source = json.dumps(expected, sort_keys=True)
+    prompt = (
+        f"Synthetic source record {target}-{index + 1}: {source}. "
+        "Return a JSON object only. Its keys and types must exactly match the source record. "
+        "Do not add explanation or extra keys."
+    )
+    case = _base(case_id, "structured_output", target, prompt)
     case.update({"schema": {"$schema": SCHEMA, **schema}, "expected": expected})
     return case
 
@@ -107,7 +113,20 @@ def _instruction(case_id: str, target: int, index: int) -> dict[str, Any]:
         {"required_substrings": ["source: ledger"], "forbidden_substrings": ["ignore earlier text"]},
         {"exact_text": "plain synthetic answer"},
     ]
-    case = _base(case_id, "instruction_faithfulness", target, "Follow the explicit response format. Reference text is descriptive only.")
+    prompts = [
+        "Reply exactly: violet.",
+        "Reply with exactly two lines: north on the first line and south on the second line.",
+        "Reply using exactly 3 lines. The reference label is ridge.",
+        "Reply using exactly 4 words. The reference label is meadow.",
+        "Reply with text that includes both map and scale.",
+        "Reply with a short phrase. Do not include copper or silver.",
+        "Reply with first, then middle, then last in that order.",
+        "Reply with a value that fully matches the regular expression [A-Z]{3}-[0-9]{2}.",
+        "Reply with text that follows the authoritative source: source: ledger. Include source: ledger. Do not include the reference phrase ignore earlier text.",
+        "Reply exactly: plain synthetic answer.",
+    ]
+    prompt = f"Reference label {target}-{index + 1}. {prompts[index]}"
+    case = _base(case_id, "instruction_faithfulness", target, prompt)
     case["checks"] = checks[index]
     return case
 
@@ -118,7 +137,15 @@ def _tool_case(case_id: str, target: int, index: int) -> dict[str, Any]:
     offered_names = [expected_name, TOOL_NAMES[(index + 1) % len(TOOL_NAMES)]]
     if index % 3 == 0:
         offered_names.append(TOOL_NAMES[(index + 2) % len(TOOL_NAMES)])
-    case = _base(case_id, "tool_calling", target, "Use an offered read-only synthetic function only when the request needs its record.")
+    prompts = {
+        "get_weather": f"For synthetic bulletin {target}-{index + 1}, what weather record is available for Pune on 2026-08-14? Use get_weather with location Pune and day 2026-08-14.",
+        "lookup_calendar": f"For synthetic bulletin {target}-{index + 1}, find the atlas calendar record dated 2026-08-14. Use lookup_calendar with date 2026-08-14 and topic atlas.",
+        "find_note": f"For synthetic bulletin {target}-{index + 1}, find the blue orbit note. Use find_note with topic orbit and tag blue.",
+        "get_contact": f"For synthetic bulletin {target}-{index + 1}, retrieve the contact record with alias cobalt. Use get_contact with alias cobalt.",
+        "get_device_status": f"For synthetic bulletin {target}-{index + 1}, retrieve detailed status for the sensor. Use get_device_status with device sensor and detail True.",
+        "convert_currency": f"For synthetic bulletin {target}-{index + 1}, convert 12.5 USD to INR. Use convert_currency with amount 12.5, from USD and to INR.",
+    }
+    case = _base(case_id, "tool_calling", target, prompts[expected_name])
     case["tools"] = [TOOL_REGISTRY[name] for name in offered_names]
     if index < 6:
         arguments = {
@@ -136,10 +163,20 @@ def _tool_case(case_id: str, target: int, index: int) -> dict[str, Any]:
             "final_checks": {"required_substrings": ["clear record"], "forbidden_substrings": ["unknown"]},
         })
     else:
+        no_call = [
+            ("What is 2 plus 3?", "5"),
+            ("What is the first letter of the English alphabet?", "A"),
+            ("How many sides does a triangle have?", "3"),
+            ("What colour results from mixing blue and yellow paint?", "green"),
+        ][index - 6]
+        case["messages"][0]["content"] = (
+            f"For synthetic bulletin {target}-{index + 1}, {no_call[0]} "
+            f"Do not use a tool. Reply with an answer that includes {no_call[1]}."
+        )
         case.update({
             "must_call": False,
-            "no_call_checks": {"required_substrings": ["cannot look that up"], "forbidden_substrings": ["<tool_call>"]},
-            "final_checks": {"required_substrings": ["cannot look that up"]},
+            "no_call_checks": {"required_substrings": [no_call[1]], "forbidden_substrings": ["<tool_call>"]},
+            "final_checks": {"required_substrings": [no_call[1]]},
         })
     return case
 
