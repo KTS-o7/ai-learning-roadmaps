@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -371,7 +372,7 @@ class CaseBuilderTests(unittest.TestCase):
                 for value in case["expected_call"]["arguments"].values():
                     self.assertIn(str(value).lower(), prompt.lower())
             else:
-                self.assertIn("exactly one numeral", prompt)
+                self.assertTrue(case["no_call_checks"])
         for track, prompts in prompts_by_track.items():
             with self.subTest(track=track):
                 self.assertEqual(len(prompts), len(set(prompts)))
@@ -415,6 +416,24 @@ class CaseBuilderTests(unittest.TestCase):
         self.assertEqual(len({json.dumps([case["no_call_checks"], case["messages"][0]["content"]], sort_keys=True) for case in no_call}), 16)
         explicit_no_call = sum("Do not call any offered function" in case["messages"][0]["content"] for case in no_call)
         self.assertLessEqual(explicit_no_call, 4)
+
+    def test_no_call_cases_cover_distinct_personal_workflow_patterns(self):
+        from build_tool_eval_cases import NO_CALL_KINDS, build_cases  # noqa: E402
+
+        no_call = [
+            case for case in build_cases()
+            if case["track"] == "tool_calling" and not case["must_call"]
+        ]
+        self.assertEqual(len(no_call), 16)
+        self.assertEqual({case["no_call_kind"] for case in no_call}, set(NO_CALL_KINDS))
+        self.assertEqual(len({case["no_call_kind"] for case in no_call}), 16)
+        normalised = {
+            re.sub(r"\b(?:[0-9]+|[A-Za-z]+-[0-9]+)\b", "<value>", case["messages"][0]["content"])
+            for case in no_call
+        }
+        self.assertEqual(len(normalised), 16)
+        for case in no_call:
+            self.assertTrue("exact_text" in case["no_call_checks"] or "required_substrings" in case["no_call_checks"])
 
     def test_builder_writes_once_and_checks_exact_committed_bytes(self):
         from build_tool_eval_cases import check_cases, write_cases_exclusive  # noqa: E402

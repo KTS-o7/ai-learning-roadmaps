@@ -60,6 +60,24 @@ TOOL_REGISTRY = {
     ),
 }
 TOOL_NAMES = tuple(TOOL_REGISTRY)
+NO_CALL_KINDS = (
+    "arithmetic",
+    "extract_field",
+    "count_items",
+    "sort_words",
+    "exact_format",
+    "lowercase",
+    "boolean_compare",
+    "supplied_choice",
+    "summary_token",
+    "unit_free_calculation",
+    "reverse_string",
+    "uppercase_field",
+    "deduplicate",
+    "equality_check",
+    "sequence_next",
+    "longest_option",
+)
 
 
 def _base(case_id: str, track: str, target: int, prompt: str) -> dict[str, Any]:
@@ -172,16 +190,34 @@ def _tool_case(case_id: str, target: int, variant: int) -> dict[str, Any]:
             "final_checks": {"required_substrings": [f"fact-{ordinal:02d}"], "forbidden_substrings": ["unknown"]},
         })
     else:
-        ordinal, factor = bucket * 4 + slot - 5, bucket * 4 + slot - 3
-        answer = str(factor * 3)
-        case = _base(case_id, "tool_calling", target, f"Synthetic bulletin {target}-no-call-{ordinal}. What is {factor} multiplied by 3? Reply with exactly one numeral.")
+        ordinal = bucket * 4 + slot - 5
+        kind, task, checks = [
+            ("arithmetic", "Source arithmetic is 14 plus 9. Reply exactly with the result as one numeral.", {"exact_text": "23"}),
+            ("extract_field", "Supplied note data has project=cedar and state=ready. Extract the project value and reply exactly with it.", {"exact_text": "cedar"}),
+            ("count_items", "The supplied list is lumen, pine, river and slate. Count its entries and reply exactly with one numeral.", {"exact_text": "4"}),
+            ("sort_words", "Sort the supplied labels alphabetically: cedar, amber, blue. Reply with lowercase labels separated by comma-space.", {"exact_text": "amber, blue, cedar"}),
+            ("exact_format", "Supplied fields are alias=Nova and level=7. Format them exactly as alias|level, preserving capitalisation.", {"exact_text": "Nova|7"}),
+            ("lowercase", "The supplied token is ORBITAL. Transform it to lowercase and reply exactly with the transformed token.", {"exact_text": "orbital"}),
+            ("boolean_compare", "Compare supplied quantities 17 and 12. Reply exactly true when the first is larger, otherwise false.", {"exact_text": "true"}),
+            ("supplied_choice", "The supplied options are cedar, atlas and beacon. The selected option is beacon. Reply exactly with the selected option.", {"exact_text": "beacon"}),
+            ("summary_token", "The supplied one-line note is: Review moved to Friday because the sample is pending. Reply with a short summary clause that includes Friday.", {"required_substrings": ["Friday"]}),
+            ("unit_free_calculation", "A supplied balance is 42 and a supplied adjustment is 8. Subtract the adjustment and reply exactly with one numeral.", {"exact_text": "34"}),
+            ("reverse_string", "The supplied code is LANTERN. Reverse its characters and reply exactly with the result.", {"exact_text": "NRETNAL"}),
+            ("uppercase_field", "The supplied priority field is high. Convert its value to uppercase and reply exactly with it.", {"exact_text": "HIGH"}),
+            ("deduplicate", "Supplied labels are cedar, amber, cedar, blue. Keep first occurrences in order and reply with comma-space separation.", {"exact_text": "cedar, amber, blue"}),
+            ("equality_check", "Supplied identifiers are left=K-17 and right=K-17. Reply exactly true when they are equal, otherwise false.", {"exact_text": "true"}),
+            ("sequence_next", "The supplied sequence is 5, 10, 15. Give the next number and reply exactly with it.", {"exact_text": "20"}),
+            ("longest_option", "Choose the longest supplied label: oak, willow, elm. Reply exactly with that label.", {"exact_text": "willow"}),
+        ][ordinal - 1]
+        case = _base(case_id, "tool_calling", target, f"Synthetic bulletin {target}-no-call-{ordinal}. {task}")
         if ordinal in (1, 5, 9, 13):
             case["messages"][0]["content"] += " Do not call any offered function."
         case["tools"] = [TOOL_REGISTRY[TOOL_NAMES[(ordinal - 1) % 6]], TOOL_REGISTRY[TOOL_NAMES[ordinal % 6]]]
         case.update({
             "must_call": False,
-            "no_call_checks": {"exact_text": answer, "forbidden_substrings": ["<tool_call>"]},
-            "final_checks": {"exact_text": answer},
+            "no_call_kind": kind,
+            "no_call_checks": {**checks, "forbidden_substrings": ["<tool_call>"]},
+            "final_checks": checks,
         })
     return case
 
