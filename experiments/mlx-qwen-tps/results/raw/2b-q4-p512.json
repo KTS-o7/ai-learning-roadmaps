@@ -1,0 +1,105 @@
+{
+  "command": [
+    "mlx_lm.benchmark",
+    "--model",
+    "<snapshot:mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3>",
+    "-p",
+    "512",
+    "-g",
+    "128",
+    "-b",
+    "1",
+    "-n",
+    "3",
+    "--delay",
+    "5"
+  ],
+  "controls": {
+    "batch_size": 1,
+    "generation_tokens": 128,
+    "measured_trials": 3,
+    "prompt_tokens": 512,
+    "warmup_runs": 1
+  },
+  "environment": {
+    "captured_at": "2026-08-13T15:18:44+05:30",
+    "cpu_cores": "11",
+    "hardware_model": "Mac15,6",
+    "machine": "arm64",
+    "macos": "26.5.2",
+    "memory_bytes": "19327352832",
+    "mlx": "0.32.0",
+    "mlx_lm": "0.31.3",
+    "power_source": "Now drawing from 'AC Power'",
+    "python": "3.12.1"
+  },
+  "label": "2b-q4-p512",
+  "model": {
+    "id": "mlx-community/Qwen3.5-2B-MLX-4bit",
+    "revision": "93760be4f1f69842a46bc13dbdc0f19e291392a3"
+  },
+  "raw_output": "Safety: MLX memory guideline=10 GiB\nRunning warmup..\nTiming with prompt_tokens=512, generation_tokens=128, batch_size=1.\nTrial 1:  prompt_tps=1168.317, generation_tps=104.431, peak_memory=1.922, total_time=1.852\nTrial 2:  prompt_tps=1159.109, generation_tps=103.061, peak_memory=1.923, total_time=1.865\nTrial 3:  prompt_tps=1168.762, generation_tps=103.711, peak_memory=1.923, total_time=1.861\nAverages: prompt_tps=1165.396, generation_tps=103.734, peak_memory=1.923\n",
+  "safety": {
+    "initial_swap_bytes": 3843492413.44,
+    "maximum_swap_bytes": 3843492413.44,
+    "memory_floor_percent": 10.0,
+    "minimum_free_percent": 38.0,
+    "mlx_memory_guideline_bytes": 10737418240.0,
+    "swap_growth_bytes": 0.0,
+    "swap_growth_limit_bytes": 1073741824.0
+  },
+  "schema_version": 1,
+  "summary": {
+    "generation_tps": {
+      "max": 104.431,
+      "mean": 103.73433333333334,
+      "median": 103.711,
+      "min": 103.061,
+      "stdev": 0.6852979887124482
+    },
+    "peak_memory_gb": {
+      "max": 1.923,
+      "mean": 1.9226666666666667,
+      "median": 1.923,
+      "min": 1.922,
+      "stdev": 0.0005773502691896904
+    },
+    "prompt_tps": {
+      "max": 1168.762,
+      "mean": 1165.396,
+      "median": 1168.317,
+      "min": 1159.109,
+      "stdev": 5.449246094644681
+    },
+    "total_time_seconds": {
+      "max": 1.865,
+      "mean": 1.8593333333333333,
+      "median": 1.861,
+      "min": 1.852,
+      "stdev": 0.006658328118479338
+    }
+  },
+  "trials": [
+    {
+      "generation_tps": 104.431,
+      "peak_memory_gb": 1.922,
+      "prompt_tps": 1168.317,
+      "total_time_seconds": 1.852,
+      "trial": 1
+    },
+    {
+      "generation_tps": 103.061,
+      "peak_memory_gb": 1.923,
+      "prompt_tps": 1159.109,
+      "total_time_seconds": 1.865,
+      "trial": 2
+    },
+    {
+      "generation_tps": 103.711,
+      "peak_memory_gb": 1.923,
+      "prompt_tps": 1168.762,
+      "total_time_seconds": 1.861,
+      "trial": 3
+    }
+  ]
+}

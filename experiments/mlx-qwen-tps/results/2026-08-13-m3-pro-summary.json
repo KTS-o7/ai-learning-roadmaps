@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-13",
+  "evidence_provenance": "The raw runs used the initial wrapper with memory and swap monitoring. The immutable revision input, 600-second timeout, monitoring-failure cleanup and exclusive result creation were added by the post-run audit; the raw measurements were not rewritten or rerun.",
+  "headline": {
+    "baseline_generation_tps": 103.06,
+    "same_model_result": "The tested 6-bit result was 28.09% slower than the 4-bit 2B baseline.",
+    "smaller_model_result": "The 0.8B 4-bit model was 98.35% faster than the 2B 4-bit baseline but failed three of four prompt diagnostics."
+  },
+  "controls": {
+    "batch_size": 1,
+    "generation_tokens": 128,
+    "measured_trials": 3,
+    "warmup_runs": 1,
+    "delay_seconds": 5,
+    "mlx_memory_guideline_gib": 10
+  },
+  "runs": [
+    {
+      "label": "baseline-2b-q4-p2048",
+      "model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+      "revision": "93760be4f1f69842a46bc13dbdc0f19e291392a3",
+      "prompt_tokens": 2048,
+      "median_prompt_tps": 1280.018,
+      "median_generation_tps": 103.06,
+      "generation_tps_stdev": 0.45640588661117387,
+      "median_peak_memory_gb": 2.429,
+      "median_total_time_seconds": 3.026,
+      "change_from_baseline_percent": 0.0,
+      "evidence": "raw/baseline-2b-q4-p2048.json",
+      "sha256": "2a5334370b1f1eb27828256dfb53d21de13756b766033c6880d8e11e9c35acbc"
+    },
+    {
+      "label": "2b-q6-p2048",
+      "model": "mlx-community/Qwen3.5-2B-6bit",
+      "revision": "ba2bcf03dd5b502646de7e32b003cf538f2ca4d6",
+      "prompt_tokens": 2048,
+      "median_prompt_tps": 1235.707,
+      "median_generation_tps": 74.112,
+      "generation_tps_stdev": 0.03873413653785256,
+      "median_peak_memory_gb": 2.891,
+      "median_total_time_seconds": 3.586,
+      "change_from_baseline_percent": -28.088492140500687,
+      "evidence": "raw/2b-q6-p2048.json",
+      "sha256": "f28ca33d57dc5d52afe0f9288392b75590f24a596aafa51197bef2fa14aa5e48"
+    },
+    {
+      "label": "2b-q4-p512",
+      "model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+      "revision": "93760be4f1f69842a46bc13dbdc0f19e291392a3",
+      "prompt_tokens": 512,
+      "median_prompt_tps": 1168.317,
+      "median_generation_tps": 103.711,
+      "generation_tps_stdev": 0.6852979887124482,
+      "median_peak_memory_gb": 1.923,
+      "median_total_time_seconds": 1.861,
+      "change_from_baseline_percent": 0.6316708713370816,
+      "evidence": "raw/2b-q4-p512.json",
+      "sha256": "13d65c44e7a35581a962c2ea74cf67a2c32f2de1f3b62a7e5244b77685e77a93"
+    },
+    {
+      "label": "2b-q4-p4096",
+      "model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+      "revision": "93760be4f1f69842a46bc13dbdc0f19e291392a3",
+      "prompt_tokens": 4096,
+      "median_prompt_tps": 1278.591,
+      "median_generation_tps": 100.115,
+      "generation_tps_stdev": 0.7765386875960051,
+      "median_peak_memory_gb": 2.498,
+      "median_total_time_seconds": 4.686,
+      "change_from_baseline_percent": -2.8575587036677734,
+      "evidence": "raw/2b-q4-p4096.json",
+      "sha256": "b6c0bb7fb17addb9e6bc03a18836b990e6287f4a2650e5d33d285e261aeda9ee"
+    },
+    {
+      "label": "0p8b-q4-p2048",
+      "model": "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+      "revision": "5d894f8cc4ef3e6c88537bf3746ed262f549da6a",
+      "prompt_tokens": 2048,
+      "median_prompt_tps": 2834.493,
+      "median_generation_tps": 204.418,
+      "generation_tps_stdev": 1.3305428716630425,
+      "median_peak_memory_gb": 1.886,
+      "median_total_time_seconds": 1.535,
+      "change_from_baseline_percent": 98.34853483407724,
+      "evidence": "raw/0p8b-q4-p2048.json",
+      "sha256": "3226d596a69b3f14c9785fd8493bce7dad8cf332ddaf1640162fe29b70cc879f"
+    }
+  ],
+  "quality": [
+    {
+      "label": "baseline-2b-q4-256",
+      "passes": 3,
+      "partials": 1,
+      "failures": 0,
+      "prompt_results": {
+        "factual": "partial",
+        "python": "pass",
+        "format": "pass",
+        "retrieval": "pass"
+      },
+      "notes": "Code, exact format and retrieval passed. The factual answer distinguished the phases but did not state that prompt processing is parallel.",
+      "evidence": "raw/quality-baseline-2b-q4-256.json",
+      "sha256": "e25f9cdd292b2a5cf987dfd623cc442a585c9700a7a615978f49bcd7b492fbd3"
+    },
+    {
+      "label": "2b-q6-256",
+      "passes": 3,
+      "partials": 1,
+      "failures": 0,
+      "prompt_results": {
+        "factual": "partial",
+        "python": "pass",
+        "format": "pass",
+        "retrieval": "pass"
+      },
+      "notes": "Code, exact format and retrieval passed. The factual answer distinguished the phases but did not state that prompt processing is parallel.",
+      "evidence": "raw/quality-2b-q6-256.json",
+      "sha256": "a79c7b7638d9222e242d4b9c5b2948130b5ec0b6cfbaf64c72025c90b96cddf0"
+    },
+    {
+      "label": "0p8b-q4-256",
+      "passes": 1,
+      "partials": 0,
+      "failures": 3,
+      "prompt_results": {
+        "factual": "fail",
+        "python": "fail",
+        "format": "fail",
+        "retrieval": "pass"
+      },
+      "notes": "Retrieval passed. The factual explanation was inaccurate, the Python validation used all instead of any, and the exact three-line format became one line.",
+      "evidence": "raw/quality-0p8b-q4-256.json",
+      "sha256": "918a7c7a3d8b471c6879b211f8d0e6bbdaf6b820c08754dcc98cb70f27824968"
+    }
+  ],
+  "safety": {
+    "lowest_free_memory_percent": 28.0,
+    "largest_swap_growth_bytes": 580061757.44,
+    "stop_thresholds_crossed": false
+  }
+}

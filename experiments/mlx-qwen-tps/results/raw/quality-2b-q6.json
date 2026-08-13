@@ -1,0 +1,76 @@
+{
+  "environment": {
+    "captured_at": "2026-08-13T15:22:12+05:30",
+    "cpu_cores": "11",
+    "hardware_model": "Mac15,6",
+    "machine": "arm64",
+    "macos": "26.5.2",
+    "memory_bytes": "19327352832",
+    "mlx": "0.32.0",
+    "mlx_lm": "0.31.3",
+    "power_source": "Now drawing from 'AC Power'",
+    "python": "3.12.1"
+  },
+  "label": "2b-q6",
+  "model": {
+    "id": "mlx-community/Qwen3.5-2B-6bit",
+    "revision": "ba2bcf03dd5b502646de7e32b003cf538f2ca4d6"
+  },
+  "safety": {
+    "initial_swap_bytes": 3835103805.44,
+    "maximum_swap_bytes": 3835103805.44,
+    "memory_floor_percent": 10.0,
+    "minimum_free_percent": 37.0,
+    "mlx_memory_guideline_bytes": 10737418240.0,
+    "swap_growth_bytes": 0.0,
+    "swap_growth_limit_bytes": 1073741824.0
+  },
+  "samples": [
+    {
+      "checks": [
+        "distinguishes parallel prompt processing from token-by-token generation",
+        "one sentence"
+      ],
+      "id": "factual",
+      "output": "Prompt processing involves the model interpreting your input instructions, while autoregressive token generation refers to the mechanism where the model predicts and outputs tokens one by one sequentially to construct a coherent response.",
+      "prompt": "Answer in one sentence: what is the difference between prompt processing and autoregressive token generation in an LLM?"
+    },
+    {
+      "checks": [
+        "valid Python",
+        "uses the standard library",
+        "includes an assertion"
+      ],
+      "id": "python",
+      "output": "```python\nfrom typing import List\n\ndef median_tps(tps: List[float]) -> float:\n    \"\"\"\n    Returns the median of a list of positive floats.\n    \n    Args:\n        tps: A list of positive floats.\n        \n    Returns:\n        The median value.\n        \n    Raises:\n        ValueError: If the input is empty or contains non-positive floats.\n    \"\"\"\n    # Standard library assertion for empty input\n    assert len(tps) > 0, \"The list of positive floats must not be empty.\"\n    \n    # Standard library assertion for non-positive floats",
+      "prompt": "Write a Python function named median_tps that accepts a list of positive floats and returns the median. Use only the standard library and include one assertion."
+    },
+    {
+      "checks": [
+        "exactly three lines",
+        "matches every requested value"
+      ],
+      "id": "format",
+      "output": "MODEL=Qwen3.5-2B\nBATCH=1\nFINETUNING=deferred",
+      "prompt": "Return exactly three lines and nothing else. Line 1: MODEL=Qwen3.5-2B. Line 2: BATCH=1. Line 3: FINETUNING=deferred."
+    },
+    {
+      "checks": [
+        "answers 1, 3, 10 GiB in order",
+        "does not invent another setting"
+      ],
+      "id": "retrieval",
+      "output": "Based on the context provided, here are the requested values listed in order:\n\n*   **Batch size**: 1\n*   **Trial count**: three\n*   **Memory guideline**: 10 GiB",
+      "prompt": "Context: The experiment uses MLX 0.32.0, MLX-LM 0.31.3, batch size 1, three measured trials, and a 10 GiB MLX memory guideline. Question: list the batch size, trial count, and memory guideline in that order."
+    }
+  ],
+  "schema_version": 1,
+  "settings": {
+    "max_tokens": 128,
+    "seed": 7,
+    "temperature": 0.7,
+    "thinking": false,
+    "top_k": 20,
+    "top_p": 0.8
+  }
+}
