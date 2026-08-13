@@ -240,6 +240,22 @@ class TelemetryParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vm_stat_delta(initial, {**initial, "compressions": 1})
 
+    def test_rejects_header_only_vm_stat(self):
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            parse_vm_stat(
+                "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            )
+
+    def test_rejects_partial_vm_stat_after_normalizing_aliases(self):
+        partial = "\n".join(
+            line
+            for line in VM_STAT_OUTPUT.splitlines()
+            if not line.startswith("Pageouts:")
+        )
+
+        with self.assertRaisesRegex(ValueError, "pageouts"):
+            parse_vm_stat(partial)
+
     def test_computes_vm_stat_deltas_with_signed_page_counts(self):
         initial = parse_vm_stat(VM_STAT_OUTPUT)
         final = {

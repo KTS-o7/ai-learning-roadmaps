@@ -266,9 +266,14 @@ def parse_vm_stat(output: object) -> dict[str, int]:
             raise ValueError(f"duplicate vm_stat counter: {key}")
         stats[key] = int(match.group("value"))
 
+    required_fields = _VM_STAT_PAGE_FIELDS + _VM_STAT_MONOTONIC_FIELDS
+    missing_fields = [field for field in required_fields if field not in stats]
+    if missing_fields:
+        raise ValueError(
+            "vm_stat missing required counters: " + ", ".join(missing_fields)
+        )
     for field in _VM_STAT_PAGE_FIELDS:
-        if field in stats:
-            stats[f"{field}_bytes"] = stats[field] * page_size_bytes
+        stats[f"{field}_bytes"] = stats[field] * page_size_bytes
     return stats
 
 
