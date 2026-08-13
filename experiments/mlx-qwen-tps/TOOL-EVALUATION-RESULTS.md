@@ -200,13 +200,13 @@ Only then should a small LoRA be trained, using separate training and held-out c
 
 ## Evidence and limits
 
-- Raw evidence: [`results/raw/tool-eval-qwen35-2b-q4.json`](results/raw/tool-eval-qwen35-2b-q4.json), SHA-256 `0bbc3e93bdfdb86b8f0367e75a775289dd9b6becaeada9262accb68ddca92cdf`
-- Compact summary: [`results/2026-08-13-m3-pro-tool-eval-summary.json`](results/2026-08-13-m3-pro-tool-eval-summary.json), SHA-256 `cee96103a342748aabd23d2661ea048478b41f39137776444930ea5f196dae4a`
+- Raw evidence: [`results/raw/tool-eval-qwen35-2b-q4.json`](results/raw/tool-eval-qwen35-2b-q4.json), SHA-256 `621d89efac46242865438dde4ce665b9a7f5dfc054bc44d7d78be8ab78ac103a`
+- Compact summary: [`results/2026-08-13-m3-pro-tool-eval-summary.json`](results/2026-08-13-m3-pro-tool-eval-summary.json), SHA-256 `bcb97b17e6f4737b5838454d6b8d937ab546d3879fa04f43af44e34ddd8e7131`
 - Frozen cases: SHA-256 `12621aeb8737500f304f3d51d37a7a4d5cb0426a7d71a52a39fbe3a87851c23e`
 - Frozen fillers: SHA-256 `652b8b0a23d203616f702e9f56f0b15ff5fb70e03448b0592196f54f3a3fa4ca`
-- Evaluator commit: `7bed5be0b8ac0bace08cd67565541fe32cbc86c6`
+- Evaluator commit: `7729e3359bb4a2530a5bd61a32e229ac54047ed8`
 - Model revision: `93760be4f1f69842a46bc13dbdc0f19e291392a3`
 
-Independent post-run review hardened later runs by removing download capability, bounding essential safety probes, validating safety arithmetic and requiring a recorded evaluator commit to be an ancestor of the current branch. Those changes did not rewrite or reinterpret this run: the analyzer verifies the source blobs at the recorded `7bed5be` commit, and rebuilding the summary remains byte-identical.
+Independent post-run review hardened later runs by removing download capability, bounding essential safety probes, validating safety arithmetic and requiring a recorded evaluator commit to be an ancestor of the current branch. Those changes did not rewrite or reinterpret this run: the analyzer verifies the source blobs at the recorded `7729e33` commit, and rebuilding the summary remains byte-identical.
 
 This is one deterministic synthetic suite on one M3 Pro laptop. Wilson intervals describe sampling uncertainty for these cases, not general model capability. Mocked read-only tool success does not prove safe production tool use.

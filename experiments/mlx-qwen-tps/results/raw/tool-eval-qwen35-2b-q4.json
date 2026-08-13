@@ -11019,7 +11019,7 @@
     "power_source": "Now drawing from 'AC Power'",
     "python": "3.12.1"
   },
-  "evaluator_commit": "7bed5be0b8ac0bace08cd67565541fe32cbc86c6",
+  "evaluator_commit": "7729e3359bb4a2530a5bd61a32e229ac54047ed8",
   "filler_bundle_sha256": "652b8b0a23d203616f702e9f56f0b15ff5fb70e03448b0592196f54f3a3fa4ca",
   "label": "qwen35-2b-q4",
   "model": {
