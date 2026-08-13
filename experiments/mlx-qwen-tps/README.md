@@ -47,7 +47,7 @@ Follow [the experiment runbook](EXPERIMENT.md). Read [the measured results](RESU
 
 ## Capability evaluation
 
-The throughput result is not enough to decide whether this model is useful for structured personal workflows. [The structured-output and mocked-tool evaluation protocol](TOOL-EVALUATION.md) adds a fixed 120-case, serial, safety-guarded assessment without changing the measured throughput conclusions above. Its raw and summary evidence will be published separately after the run.
+The throughput result is not enough to decide whether this model is useful for structured personal workflows. [The structured-output and mocked-tool evaluation protocol](TOOL-EVALUATION.md) adds a fixed 120-case, serial, safety-guarded assessment without changing the measured throughput conclusions above. [The measured capability results](TOOL-EVALUATION-RESULTS.md) show that the model is fast but does not yet meet the declared structured-output and tool-workflow quality gates.
 
 ## Sources
 
