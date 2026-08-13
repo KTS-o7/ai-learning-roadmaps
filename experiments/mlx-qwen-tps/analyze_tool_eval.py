@@ -10,7 +10,7 @@ from typing import Any
 
 from bench import EXPERIMENT_DIR, safe_output_path
 from benchlib import write_json_exclusive
-from tool_eval import CASES_PATH, FILLERS_PATH, MAX_CASES, MODEL_REVISION, source_hashes
+from tool_eval import CASES_PATH, FILLERS_PATH, MAX_CASES, source_hashes, validate_raw_payload
 from tool_eval_lib import load_cases, sha256_file, strict_json_loads, summarize_evaluation, validate_case_bundle
 
 
@@ -25,20 +25,13 @@ def validate_raw_evidence(payload: dict[str, Any]) -> None:
     """Prove raw evidence still agrees with frozen inputs and evaluator files."""
     cases = load_cases(CASES_PATH)
     validate_case_bundle(cases, expected_count=MAX_CASES)
-    if payload.get("schema_version") != 1:
-        raise ValueError("raw evidence schema version is not supported")
-    if payload.get("model", {}).get("revision") != MODEL_REVISION:
-        raise ValueError("raw evidence model revision does not match the fixed protocol")
-    if payload.get("case_bundle_sha256") != sha256_file(CASES_PATH):
-        raise ValueError("raw evidence case-bundle hash does not match current bundle")
-    if payload.get("filler_bundle_sha256") != sha256_file(FILLERS_PATH):
-        raise ValueError("raw evidence filler hash does not match current fillers")
-    if payload.get("source_hashes") != source_hashes():
-        raise ValueError("raw evidence evaluator source hashes do not match this checkout")
-    output_cases = payload.get("cases")
-    expected_ids = [case["id"] for case in cases]
-    if not isinstance(output_cases, list) or [case.get("id") for case in output_cases if isinstance(case, dict)] != expected_ids:
-        raise ValueError("raw evidence cases do not match the frozen bundle")
+    validate_raw_payload(
+        payload,
+        cases=cases,
+        case_hash=sha256_file(CASES_PATH),
+        filler_hash=sha256_file(FILLERS_PATH),
+        expected_source_hashes=source_hashes(),
+    )
 
 
 def build_summary(raw_path: Path) -> dict[str, Any]:

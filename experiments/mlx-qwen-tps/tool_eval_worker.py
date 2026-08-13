@@ -36,6 +36,33 @@ MAX_RETRIES = 1
 MAX_PROMPT_TOKENS = 4160
 
 
+def canonicalize_fillers(raw_fillers: Any) -> list[str]:
+    """Validate the checked-in inert-record artifact and render canonical JSON.
+
+    Fillers are deliberately structured records, not prompt text.  Keeping the
+    checked-in objects prevents a hidden second corpus; canonical JSON gives
+    their inert reference content a stable, tokenizer-visible representation.
+    """
+    if not isinstance(raw_fillers, list) or not raw_fillers:
+        raise ValueError("fillers must be a non-empty list of inert records")
+    required = {"archive", "entry", "facts"}
+    canonical: list[str] = []
+    for index, record in enumerate(raw_fillers):
+        if not isinstance(record, dict) or set(record) != required:
+            raise ValueError(f"filler {index} must contain only archive, entry and facts")
+        archive, entry, facts = record["archive"], record["entry"], record["facts"]
+        if not isinstance(archive, str) or not archive or not isinstance(entry, str) or not entry:
+            raise ValueError(f"filler {index} archive and entry must be non-empty text")
+        if not isinstance(facts, list) or not facts or not all(isinstance(fact, str) and fact for fact in facts):
+            raise ValueError(f"filler {index} facts must be a non-empty list of text")
+        try:
+            rendered = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"filler {index} must be finite JSON") from error
+        canonical.append(rendered)
+    return canonical
+
+
 def _token_ids(tokenizer: Any, prompt: str) -> list[Any]:
     """Tokenise through the supplied native tokenizer without model imports."""
     try:
@@ -68,7 +95,7 @@ def _apply_template(tokenizer: Any, messages: list[dict[str, str]], tools: list[
 def render_case_prompt(
     tokenizer: Any,
     case: dict[str, Any],
-    fillers: list[str],
+    fillers: list[Any],
     *,
     target_tokens: int | None = None,
 ) -> dict[str, Any]:
@@ -76,8 +103,7 @@ def render_case_prompt(
     target = case["target_tokens"] if target_tokens is None else target_tokens
     if not isinstance(target, int) or not 1 <= target <= MAX_PROMPT_TOKENS:
         raise ValueError("target prompt tokens must be from 1 through 4,160")
-    if not isinstance(fillers, list) or not fillers or not all(isinstance(item, str) and item for item in fillers):
-        raise ValueError("fillers must be a non-empty list of text records")
+    fillers = canonicalize_fillers(fillers)
     tools = case.get("tools") if case.get("track") == "tool_calling" else None
     started = time.monotonic()
     base_messages = list(case["messages"])
@@ -156,13 +182,14 @@ def run_case_state_machine(
     render_tool_result: Callable[[str, dict[str, Any]], str],
     render_retry: Callable[[str, str], str] | None = None,
     initial_template_seconds: float = 0.0,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Execute raw, at-most-one retry and (only then) mocked tool workflow.
 
     ``generate`` and ``render_tool_result`` are injected so this protocol has a
     complete non-model test seam.  No callable tool is accepted or invoked.
     """
-    started = time.monotonic()
+    started = clock()
     attempts: list[dict[str, Any]] = []
     def set_template_time(attempt: dict[str, Any], seconds: float) -> None:
         attempt["template_seconds"] = seconds
@@ -180,14 +207,15 @@ def run_case_state_machine(
     retry_reason: str | None = None
     if not raw_score["strict_pass"]:
         retry_reason = build_retry_message(raw_score)
-        retry_started = time.monotonic()
+        retry_started = clock()
         retry_prompt = (
             render_retry(raw_output, retry_reason)
             if render_retry is not None
             else prompt + "\n\n" + retry_reason
         )
+        retry_template_seconds = clock() - retry_started
         retry_attempt = generate(retry_prompt, case["max_tokens"], "retry")
-        set_template_time(retry_attempt, time.monotonic() - retry_started)
+        set_template_time(retry_attempt, retry_template_seconds)
         selected_output = retry_attempt["output"]
         selected_score, selected_call = _score_response(case, selected_output, parse_call)
         attempts.append(retry_attempt)
@@ -200,10 +228,11 @@ def run_case_state_machine(
         and selected_call is not None
         and selected_score["call_pass"]
     ):
-        final_started = time.monotonic()
+        final_started = clock()
         tool_prompt = render_tool_result(selected_output, selected_call)
+        final_template_seconds = clock() - final_started
         final_attempt = generate(tool_prompt, case["max_tokens"], "final")
-        set_template_time(final_attempt, time.monotonic() - final_started)
+        set_template_time(final_attempt, final_template_seconds)
         final_answer = final_attempt["output"]
         selected_score = _tool_final_score(case, selected_call, final_answer)
         attempts.append(final_attempt)
@@ -225,7 +254,7 @@ def run_case_state_machine(
         "attempt_count": len(attempts),
         "retry_count": 0 if retry_reason is None else 1,
         "retry_reason": retry_reason,
-        "elapsed_seconds": time.monotonic() - started,
+        "elapsed_seconds": clock() - started,
     }
 
 
@@ -334,8 +363,7 @@ def run_worker(args: argparse.Namespace) -> dict[str, Any]:
     cases = load_cases(args.cases)
     validate_case_bundle(cases, expected_count=MAX_CASES)
     fillers = json.loads(args.fillers.read_text(encoding="utf-8"))
-    if not isinstance(fillers, list) or not all(isinstance(item, str) for item in fillers):
-        raise ValueError("fillers file must be a JSON list of strings")
+    canonicalize_fillers(fillers)
     if sha256_file(args.cases) != args.case_hash or sha256_file(args.fillers) != args.filler_hash:
         raise ValueError("source input hash mismatch")
 

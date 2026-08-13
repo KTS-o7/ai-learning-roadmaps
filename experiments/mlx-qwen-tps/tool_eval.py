@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,17 @@ SOURCE_PATHS = (
     FILLERS_PATH,
     EXPERIMENT_DIR / "requirements-lock.txt",
 )
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+_ATTEMPT_NUMBERS = (
+    "template_seconds", "tokenize_seconds", "prompt_tokens", "generated_tokens",
+    "total_tokens", "inference_seconds", "total_seconds", "output_characters",
+    "mlx_active_before_bytes", "mlx_cache_before_bytes", "mlx_peak_bytes",
+    "mlx_active_after_bytes", "mlx_cache_after_bytes",
+)
+_ATTEMPT_OPTIONAL_NUMBERS = (
+    "ttft_seconds", "prompt_to_first_token_seconds", "prompt_tps",
+    "generation_tps", "decode_seconds", "decode_tps",
+)
 
 
 def evaluator_commit() -> str:
@@ -75,6 +87,107 @@ def _finite_json(value: Any) -> bool:
     return False
 
 
+def _finite_nonnegative(value: Any, label: str, *, integer: bool = False) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{label} must be a finite non-negative number")
+    if integer and type(value) is not int:
+        raise ValueError(f"{label} must be a non-negative integer")
+
+
+def _validate_attempt(attempt: Any, *, case_id: str, index: int) -> None:
+    if not isinstance(attempt, dict):
+        raise ValueError(f"case {case_id} attempt {index} must be an object")
+    phase = attempt.get("phase")
+    if phase not in ("raw", "retry", "final"):
+        raise ValueError(f"case {case_id} attempt {index} has an invalid phase")
+    if not isinstance(attempt.get("output"), str):
+        raise ValueError(f"case {case_id} attempt {index} output must be text")
+    for name in _ATTEMPT_NUMBERS:
+        _finite_nonnegative(attempt.get(name), f"case {case_id} attempt {index} {name}", integer=name.endswith(("_tokens", "_characters", "_bytes")))
+    for name in _ATTEMPT_OPTIONAL_NUMBERS:
+        value = attempt.get(name)
+        if value is not None:
+            _finite_nonnegative(value, f"case {case_id} attempt {index} {name}")
+    if attempt["total_tokens"] != attempt["prompt_tokens"] + attempt["generated_tokens"]:
+        raise ValueError(f"case {case_id} attempt {index} total_tokens is inconsistent")
+    if attempt["output_characters"] != len(attempt["output"]):
+        raise ValueError(f"case {case_id} attempt {index} output_characters is inconsistent")
+    component_seconds = attempt["template_seconds"] + attempt["tokenize_seconds"] + attempt["inference_seconds"]
+    if attempt["total_seconds"] + 1e-12 < component_seconds:
+        raise ValueError(f"case {case_id} attempt {index} total_seconds is inconsistent")
+    if attempt.get("finish_reason") is not None and not isinstance(attempt.get("finish_reason"), str):
+        raise ValueError(f"case {case_id} attempt {index} finish_reason must be text or null")
+
+
+def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> None:
+    """Validate complete typed per-case evidence shared by parent and analyzer."""
+    if not isinstance(results, list) or len(results) != MAX_CASES:
+        raise ValueError("worker payload must contain exactly 120 cases")
+    expected_ids = [case["id"] for case in cases]
+    actual_ids = [result.get("id") if isinstance(result, dict) else None for result in results]
+    if actual_ids != expected_ids:
+        raise ValueError("worker payload case IDs do not match the frozen bundle")
+    for result, case in zip(results, cases, strict=True):
+        if not isinstance(result, dict):
+            raise ValueError("worker payload case result must be an object")
+        case_id = case["id"]
+        if result.get("track") != case["track"] or result.get("target_tokens") != case["target_tokens"]:
+            raise ValueError("worker payload case metadata does not match frozen bundle")
+        for name in ("raw_output", "guarded_output"):
+            if not isinstance(result.get(name), str):
+                raise ValueError(f"case {case_id} {name} must be text")
+        if result.get("final_output") is not None and not isinstance(result.get("final_output"), str):
+            raise ValueError(f"case {case_id} final_output must be text or null")
+        for name in ("raw_call", "guarded_call"):
+            call = result.get(name)
+            if call is not None and (
+                not isinstance(call, dict)
+                or not isinstance(call.get("name"), str)
+                or not isinstance(call.get("arguments"), dict)
+            ):
+                raise ValueError(f"case {case_id} {name} must be a parsed call object or null")
+        for score_name in ("raw_score", "guarded_score"):
+            score = result.get(score_name)
+            if not isinstance(score, dict) or type(score.get("strict_pass")) is not bool:
+                raise ValueError(f"worker payload {score_name} must contain boolean strict_pass")
+        render = result.get("render")
+        if not isinstance(render, dict):
+            raise ValueError(f"case {case_id} render metadata is required")
+        prompt_tokens = render.get("prompt_tokens")
+        target = case["target_tokens"]
+        if type(prompt_tokens) is not int or not target <= prompt_tokens <= target + 64 or prompt_tokens > 4160:
+            raise ValueError(f"case {case_id} rendered prompt is outside its bounded bucket")
+        if not isinstance(render.get("rendered_prompt_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", render["rendered_prompt_sha256"]):
+            raise ValueError(f"case {case_id} rendered prompt hash is invalid")
+        _finite_nonnegative(render.get("template_seconds"), f"case {case_id} render template_seconds")
+        _finite_nonnegative(render.get("filler_records"), f"case {case_id} filler_records", integer=True)
+        _finite_nonnegative(result.get("elapsed_seconds"), f"case {case_id} elapsed_seconds")
+        attempts = result.get("attempts")
+        if not isinstance(attempts, list) or not attempts:
+            raise ValueError(f"case {case_id} attempts are required")
+        for index, attempt in enumerate(attempts):
+            _validate_attempt(attempt, case_id=case_id, index=index)
+        phases = [attempt["phase"] for attempt in attempts]
+        if phases[0] != "raw" or phases.count("raw") != 1 or phases.count("retry") > 1 or phases.count("final") > 1:
+            raise ValueError(f"case {case_id} attempt phases are inconsistent")
+        if result.get("attempt_count") != len(attempts) or result.get("retry_count") != phases.count("retry"):
+            raise ValueError(f"case {case_id} retry or attempt count is inconsistent")
+        if result["retry_count"] not in (0, 1) or (
+            result["retry_count"] == 0 and result.get("retry_reason") is not None
+        ) or (
+            result["retry_count"] == 1 and not isinstance(result.get("retry_reason"), str)
+        ):
+            raise ValueError(f"case {case_id} retry reason is inconsistent")
+        if result["raw_output"] != attempts[0]["output"]:
+            raise ValueError(f"case {case_id} raw_output does not match the raw attempt")
+        guarded_attempt = next((attempt for attempt in attempts if attempt["phase"] == "retry"), attempts[0])
+        if result["guarded_output"] != guarded_attempt["output"]:
+            raise ValueError(f"case {case_id} guarded_output does not match its attempt")
+        final_attempt = next((attempt for attempt in attempts if attempt["phase"] == "final"), None)
+        if (final_attempt is None) != (result["final_output"] is None) or (final_attempt is not None and result["final_output"] != final_attempt["output"]):
+            raise ValueError(f"case {case_id} final_output does not match its attempt")
+
+
 def validate_worker_payload(
     payload: dict[str, Any], *, cases: list[dict[str, Any]], case_hash: str,
     filler_hash: str, commit: str, expected_source_hashes: dict[str, str],
@@ -100,22 +213,72 @@ def validate_worker_payload(
     for name in ("tool_eval_worker.py", "tool_eval_lib.py"):
         if not isinstance(child_sources, dict) or child_sources.get(name) != expected_source_hashes[name]:
             raise ValueError(f"worker payload source hash mismatch for {name}")
-    output_cases = payload.get("cases")
-    if not isinstance(output_cases, list) or len(output_cases) != MAX_CASES:
-        raise ValueError("worker payload must contain exactly 120 cases")
-    expected_ids = [case["id"] for case in cases]
-    actual_ids = [case.get("id") if isinstance(case, dict) else None for case in output_cases]
-    if actual_ids != expected_ids:
-        raise ValueError("worker payload case IDs do not match the frozen bundle")
-    for result, case in zip(output_cases, cases, strict=True):
-        if result.get("track") != case["track"] or result.get("target_tokens") != case["target_tokens"]:
-            raise ValueError("worker payload case metadata does not match frozen bundle")
-        if not isinstance(result.get("raw_score"), dict) or not isinstance(result.get("guarded_score"), dict):
-            raise ValueError("worker payload case scores are missing")
-        if type(result["raw_score"].get("strict_pass")) is not bool or type(result["guarded_score"].get("strict_pass")) is not bool:
-            raise ValueError("worker payload strict scores must be booleans")
-        if result.get("retry_count") not in (0, 1):
-            raise ValueError("worker payload allows at most one retry")
+    validate_evaluation_cases(payload.get("cases"), cases=cases)
+
+
+def validate_raw_payload(
+    payload: dict[str, Any], *, cases: list[dict[str, Any]], case_hash: str,
+    filler_hash: str, expected_source_hashes: dict[str, str],
+) -> None:
+    """Validate immutable parent-bound evidence before analysis or reporting."""
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1 or not _finite_json(payload):
+        raise ValueError("raw evidence must be a finite schema_version 1 object")
+    expected_settings = {
+        "max_cases": MAX_CASES, "max_tokens": MAX_TOKENS,
+        "max_retries": MAX_RETRIES, "memory_limit_gib": MEMORY_LIMIT_GIB,
+        "batch_size": 1, "sampling": "greedy", "warmup_runs": 1,
+    }
+    if payload.get("settings") != expected_settings:
+        raise ValueError("raw evidence settings do not match the fixed protocol")
+    if payload.get("case_bundle_sha256") != case_hash or payload.get("filler_bundle_sha256") != filler_hash:
+        raise ValueError("raw evidence input hashes do not match frozen inputs")
+    if payload.get("source_hashes") != expected_source_hashes:
+        raise ValueError("raw evidence evaluator source hashes do not match this checkout")
+    model = payload.get("model")
+    if model != {"id": MODEL_ID, "revision": MODEL_REVISION}:
+        raise ValueError("raw evidence model does not match the fixed protocol")
+    if not isinstance(payload.get("evaluator_commit"), str) or not _COMMIT_SHA.fullmatch(payload["evaluator_commit"]):
+        raise ValueError("raw evidence evaluator commit is invalid")
+    if not isinstance(payload.get("label"), str) or not payload["label"]:
+        raise ValueError("raw evidence label is required")
+    if not isinstance(payload.get("command"), list) or not all(isinstance(item, str) for item in payload["command"]):
+        raise ValueError("raw evidence command must be a string list")
+    environment = payload.get("environment")
+    if not isinstance(environment, dict) or not environment or not all(isinstance(key, str) and isinstance(value, str) for key, value in environment.items()):
+        raise ValueError("raw evidence environment must be a non-empty string map")
+    safety = payload.get("safety")
+    if not isinstance(safety, dict):
+        raise ValueError("raw evidence safety is required")
+    for name in ("initial_swap_bytes", "maximum_swap_bytes", "swap_growth_bytes", "minimum_free_percent", "memory_floor_percent", "swap_growth_limit_bytes", "mlx_memory_guideline_bytes", "maximum_run_seconds"):
+        _finite_nonnegative(safety.get(name), f"raw evidence safety {name}")
+    if safety["maximum_run_seconds"] != MAX_RUN_SECONDS or safety["mlx_memory_guideline_bytes"] != MEMORY_LIMIT_GIB * 1024**3:
+        raise ValueError("raw evidence safety limits do not match the fixed protocol")
+    telemetry = safety.get("host_telemetry")
+    if not isinstance(telemetry, dict):
+        raise ValueError("raw evidence host telemetry is required")
+    if type(telemetry.get("sample_count")) is not int or telemetry["sample_count"] < 0:
+        raise ValueError("raw evidence host telemetry sample_count is invalid")
+    if not isinstance(telemetry.get("telemetry_errors"), list) or not all(isinstance(item, str) for item in telemetry["telemetry_errors"]):
+        raise ValueError("raw evidence host telemetry errors are invalid")
+    for name in ("max_rss_bytes", "max_vsz_bytes", "max_cpu_percent"):
+        if name not in telemetry:
+            raise ValueError(f"raw evidence host telemetry {name} is required")
+        value = telemetry.get(name)
+        if value is not None:
+            _finite_nonnegative(value, f"raw evidence host telemetry {name}")
+    for name in ("initial_thermal", "final_thermal", "initial_power", "final_power"):
+        if name not in telemetry:
+            raise ValueError(f"raw evidence host telemetry {name} is required")
+        value = telemetry.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"raw evidence host telemetry {name} must be text or null")
+    for name in ("initial_vm_stat", "final_vm_stat", "vm_stat_delta"):
+        if name not in telemetry:
+            raise ValueError(f"raw evidence host telemetry {name} is required")
+        value = telemetry.get(name)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f"raw evidence host telemetry {name} must be an object or null")
+    validate_evaluation_cases(payload.get("cases"), cases=cases)
 
 
 def safe_raw_output_path(raw_output: str) -> Path:
