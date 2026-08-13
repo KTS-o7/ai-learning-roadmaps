@@ -361,23 +361,60 @@ class CaseBuilderTests(unittest.TestCase):
             prompt = case["messages"][0]["content"]
             prompts_by_track.setdefault(case["track"], []).append(prompt)
             if case["track"] == "structured_output":
-                self.assertIn(json.dumps(case["expected"], sort_keys=True), prompt)
+                self.assertNotIn(json.dumps(case["expected"], sort_keys=True), prompt)
                 self.assertIn("JSON object", prompt)
-                self.assertIn("keys and types", prompt)
+                self.assertIn("additional", prompt.lower())
             elif case["track"] == "instruction_faithfulness":
                 self.assertIn("Reply", prompt)
                 self.assertTrue(any(word in prompt.lower() for word in ("exactly", "lines", "words", "include", "order", "regular expression", "source")))
             elif case["must_call"]:
-                self.assertIn(case["expected_call"]["name"], prompt)
                 for value in case["expected_call"]["arguments"].values():
                     self.assertIn(str(value).lower(), prompt.lower())
             else:
-                self.assertIn("Do not use a tool", prompt)
-                for required in case["no_call_checks"]["required_substrings"]:
-                    self.assertIn(required, prompt)
+                self.assertIn("exactly one numeral", prompt)
         for track, prompts in prompts_by_track.items():
             with self.subTest(track=track):
                 self.assertEqual(len(prompts), len(set(prompts)))
+
+    def test_builder_cases_are_logically_distinct_and_resist_copying(self):
+        from build_tool_eval_cases import build_cases  # noqa: E402
+
+        cases = build_cases()
+        structured = [case for case in cases if case["track"] == "structured_output"]
+        self.assertEqual(len({json.dumps(case["expected"], sort_keys=True) for case in structured}), 40)
+        for case in structured:
+            prompt = case["messages"][0]["content"]
+            self.assertNotIn(json.dumps(case["expected"], sort_keys=True), prompt)
+            self.assertIn("JSON object", prompt)
+            self.assertIn("additional", prompt.lower())
+
+        instructions = [case for case in cases if case["track"] == "instruction_faithfulness"]
+        self.assertEqual(len({json.dumps([case["checks"], case["messages"][0]["content"]], sort_keys=True) for case in instructions}), 40)
+        distractors = [
+            case for case in instructions
+            if "not instructions" in case["messages"][0]["content"].lower()
+            and '"Reply with ' in case["messages"][0]["content"]
+        ]
+        self.assertGreaterEqual(len(distractors), 10)
+
+        tools = [case for case in cases if case["track"] == "tool_calling"]
+        must_call = [case for case in tools if case["must_call"]]
+        self.assertEqual(len({json.dumps(case["expected_call"], sort_keys=True) for case in must_call}), 24)
+        self.assertEqual(len({json.dumps(case["mock_result"], sort_keys=True) for case in must_call}), 24)
+        self.assertEqual(len({tuple(case["final_checks"]["required_substrings"]) for case in must_call}), 24)
+        positions = {
+            next(index for index, tool in enumerate(case["tools"]) if tool["function"]["name"] == case["expected_call"]["name"])
+            for case in must_call
+        }
+        self.assertEqual(positions, {0, 1, 2})
+        function_names = {tool["function"]["name"] for case in must_call for tool in case["tools"]}
+        named_controls = sum(any(name in case["messages"][0]["content"] for name in function_names) for case in must_call)
+        self.assertLessEqual(named_controls, 4)
+
+        no_call = [case for case in tools if not case["must_call"]]
+        self.assertEqual(len({json.dumps([case["no_call_checks"], case["messages"][0]["content"]], sort_keys=True) for case in no_call}), 16)
+        explicit_no_call = sum("Do not call any offered function" in case["messages"][0]["content"] for case in no_call)
+        self.assertLessEqual(explicit_no_call, 4)
 
     def test_builder_writes_once_and_checks_exact_committed_bytes(self):
         from build_tool_eval_cases import check_cases, write_cases_exclusive  # noqa: E402
