@@ -649,19 +649,74 @@ class ParentPayloadTests(unittest.TestCase):
 
     @classmethod
     def result(cls, case):
-        output = "ok"
+        if case["track"] == "structured_output":
+            output = json.dumps(case["expected"], separators=(",", ":"))
+            call = None
+            score = score_structured(case, output)
+            attempts = [cls.attempt("raw", output)]
+            final_output = None
+        elif case["track"] == "instruction_faithfulness":
+            output = "North\nSouth"
+            call = None
+            score = score_instruction(case, output)
+            attempts = [cls.attempt("raw", output)]
+            final_output = None
+        elif case["must_call"]:
+            output = "<tool_call><function=get_weather></function></tool_call>"
+            call = case["expected_call"]
+            final_output = "The weather is clear."
+            score = score_tool(case, call, final_output)
+            attempts = [cls.attempt("raw", output), cls.attempt("final", final_output)]
+        else:
+            output = "I cannot look that up."
+            call = None
+            final_output = None
+            score = score_tool(case, call, output)
+            attempts = [cls.attempt("raw", output)]
         return {
             "id": case["id"], "track": case["track"], "target_tokens": case["target_tokens"],
-            "raw_output": output, "raw_call": None, "guarded_output": output,
-            "guarded_call": None, "final_output": None,
-            "raw_score": {"strict_pass": False}, "guarded_score": {"strict_pass": True},
+            "raw_output": output, "raw_call": call, "guarded_output": output,
+            "guarded_call": call, "final_output": final_output,
+            "raw_score": score, "guarded_score": score,
             "render": {
                 "prompt_tokens": case["target_tokens"], "rendered_prompt_sha256": "d" * 64,
                 "filler_records": 1, "template_seconds": 0.1,
             },
-            "attempts": [cls.attempt()], "attempt_count": 1, "retry_count": 0,
+            "attempts": attempts, "attempt_count": len(attempts), "retry_count": 0,
             "retry_reason": None, "elapsed_seconds": 0.7,
         }
+
+    @classmethod
+    def retry_result(cls, case):
+        raw_output = "{bad" if case["track"] == "structured_output" else "not a tool call"
+        if case["track"] == "structured_output":
+            guarded_output = json.dumps(case["expected"], separators=(",", ":"))
+            raw_call = guarded_call = None
+            raw_score = score_structured(case, raw_output)
+            guarded_score = score_structured(case, guarded_output)
+            final_output = None
+            attempts = [cls.attempt("raw", raw_output), cls.attempt("retry", guarded_output)]
+        else:
+            guarded_output = "<tool_call><function=get_weather></function></tool_call>"
+            raw_call = None
+            guarded_call = case["expected_call"]
+            final_output = "The weather is clear."
+            raw_score = score_tool(case, raw_call, include_final=False)
+            guarded_score = score_tool(case, guarded_call, final_output)
+            attempts = [
+                cls.attempt("raw", raw_output), cls.attempt("retry", guarded_output),
+                cls.attempt("final", final_output),
+            ]
+        result = cls.result(case)
+        result.update({
+            "raw_output": raw_output, "raw_call": raw_call,
+            "guarded_output": guarded_output, "guarded_call": guarded_call,
+            "final_output": final_output, "raw_score": raw_score,
+            "guarded_score": guarded_score, "attempts": attempts,
+            "attempt_count": len(attempts), "retry_count": 1,
+            "retry_reason": "validation failed",
+        })
+        return result
 
     def test_parent_rejects_wrong_worker_contract_and_builds_pinned_command(self):
         cases = valid_bundle()
@@ -675,6 +730,7 @@ class ParentPayloadTests(unittest.TestCase):
             "case_bundle_sha256": "a" * 64,
             "filler_bundle_sha256": "b" * 64,
             "evaluator_commit": "c" * 40,
+            "model_load_seconds": 1.0, "warmup": {"seconds": 0.1, "max_tokens": 1},
             "source_hashes": {name: source_hashes[name] for name in ("tool_eval_worker.py", "tool_eval_lib.py")},
             "cases": [self.result(case) for case in cases],
         }
@@ -705,6 +761,8 @@ class ParentPayloadTests(unittest.TestCase):
             "settings": {"max_cases": 120, "max_tokens": 256, "max_retries": 1, "memory_limit_gib": 10, "batch_size": 1, "sampling": "greedy", "warmup_runs": 1},
             "case_bundle_sha256": "b" * 64, "filler_bundle_sha256": "c" * 64,
             "source_hashes": sources, "evaluator_commit": "d" * 40,
+            "model_load_seconds": 1.0, "warmup": {"seconds": 0.1, "max_tokens": 1},
+            "worker_log": "",
             "label": "test", "model": {"id": MODEL_ID, "revision": MODEL_REVISION},
             "command": ["python", "tool_eval.py"], "environment": {"python": "3.12"},
             "safety": {
@@ -730,6 +788,56 @@ class ParentPayloadTests(unittest.TestCase):
         corrupted = json.loads(json.dumps(raw))
         del corrupted["cases"][0]["attempts"][0]["mlx_peak_bytes"]
         with self.assertRaisesRegex(ValueError, "mlx_peak_bytes"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+
+    def test_raw_evidence_recomputes_scores_and_allows_only_four_sequences(self):
+        cases = valid_bundle()
+        sources = {"source.py": "a" * 64}
+        results = [self.result(case) for case in cases]
+        retry_structured = next(case for case in cases if case["track"] == "structured_output" and case["id"] != cases[0]["id"])
+        retry_tool = next(case for case in cases if case["track"] == "tool_calling" and case["must_call"])
+        results[cases.index(retry_structured)] = self.retry_result(retry_structured)
+        results[cases.index(retry_tool)] = self.retry_result(retry_tool)
+        raw = {
+            "schema_version": 1,
+            "settings": {"max_cases": 120, "max_tokens": 256, "max_retries": 1, "memory_limit_gib": 10, "batch_size": 1, "sampling": "greedy", "warmup_runs": 1},
+            "case_bundle_sha256": "b" * 64, "filler_bundle_sha256": "c" * 64,
+            "source_hashes": sources, "evaluator_commit": "d" * 40,
+            "model_load_seconds": 1.0, "warmup": {"seconds": 0.1, "max_tokens": 1}, "worker_log": "",
+            "label": "test", "model": {"id": MODEL_ID, "revision": MODEL_REVISION}, "command": ["python"], "environment": {"python": "3.12"},
+            "safety": {
+                "initial_swap_bytes": 1.0, "maximum_swap_bytes": 1.0, "swap_growth_bytes": 0.0, "minimum_free_percent": 20.0, "memory_floor_percent": 10.0, "swap_growth_limit_bytes": 1.0, "mlx_memory_guideline_bytes": 10 * 1024**3, "maximum_run_seconds": 600.0,
+                "host_telemetry": {"sample_count": 0, "telemetry_errors": [], "max_rss_bytes": None, "max_vsz_bytes": None, "max_cpu_percent": None, "initial_thermal": None, "final_thermal": None, "initial_power": None, "final_power": None, "initial_vm_stat": None, "final_vm_stat": None, "vm_stat_delta": None},
+            },
+            "cases": results,
+        }
+        validate_raw_payload(raw, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        for key in ("model_load_seconds", "warmup", "worker_log"):
+            corrupted = json.loads(json.dumps(raw))
+            corrupted.pop(key)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["cases"][0]["raw_score"] = {"strict_pass": True}
+        with self.assertRaisesRegex(ValueError, "raw_score"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["cases"][0]["attempts"].append(self.attempt("final", "not allowed"))
+        corrupted["cases"][0]["attempt_count"] += 1
+        corrupted["cases"][0]["final_output"] = "not allowed"
+        with self.assertRaisesRegex(ValueError, "final attempt"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        corrupted = json.loads(json.dumps(raw))
+        corrupted["cases"][0]["attempts"] = [
+            self.attempt("raw", corrupted["cases"][0]["raw_output"]),
+            self.attempt("final", "bad"), self.attempt("retry", "bad"),
+        ]
+        corrupted["cases"][0]["attempt_count"] = 3
+        corrupted["cases"][0]["retry_count"] = 1
+        corrupted["cases"][0]["retry_reason"] = "validation failed"
+        corrupted["cases"][0]["final_output"] = "bad"
+        corrupted["cases"][0]["guarded_output"] = "bad"
+        with self.assertRaisesRegex(ValueError, "phases"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
 
 

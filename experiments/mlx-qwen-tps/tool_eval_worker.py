@@ -165,7 +165,7 @@ def _score_response(case: dict[str, Any], output: str, parse_call: Callable[[str
     if parse_error:
         score["failure_codes"].append(parse_error)
         score["strict_pass"] = False
-    return score, None
+    return score, call
 
 
 def _tool_final_score(case: dict[str, Any], call: dict[str, Any], final_answer: str) -> dict[str, Any]:

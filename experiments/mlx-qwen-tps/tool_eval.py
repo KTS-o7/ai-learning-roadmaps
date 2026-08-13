@@ -25,7 +25,15 @@ from bench import (
     validate_model_selection,
 )
 from benchlib import validate_revision, write_json_exclusive
-from tool_eval_lib import load_cases, parse_tool_eval_payload, sha256_file, validate_case_bundle
+from tool_eval_lib import (
+    load_cases,
+    parse_tool_eval_payload,
+    score_instruction,
+    score_structured,
+    score_tool,
+    sha256_file,
+    validate_case_bundle,
+)
 
 
 MODEL_ID = "mlx-community/Qwen3.5-2B-MLX-4bit"
@@ -92,6 +100,62 @@ def _finite_nonnegative(value: Any, label: str, *, integer: bool = False) -> Non
         raise ValueError(f"{label} must be a finite non-negative number")
     if integer and type(value) is not int:
         raise ValueError(f"{label} must be a non-negative integer")
+
+
+def _typed_json_equal(left: Any, right: Any) -> bool:
+    """Compare evidence values without accepting bool/int or int/float aliases."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _typed_json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _typed_json_equal(item, right[index]) for index, item in enumerate(left)
+        )
+    return left == right
+
+
+def _tool_score_from_evidence(
+    case: dict[str, Any], call: dict[str, Any] | None, output: str,
+    final_output: str | None, *, include_final: bool,
+) -> dict[str, Any]:
+    """Reproduce worker tool scoring without importing a tokenizer or model."""
+    if case["must_call"]:
+        score = score_tool(case, call, final_output, include_final=include_final)
+    else:
+        score = score_tool(case, call, output)
+    if call is None and "<tool_call" in output:
+        score["failure_codes"].append("tool_envelope")
+        score["strict_pass"] = False
+    return score
+
+
+def _expected_score(
+    case: dict[str, Any], *, output: str, call: dict[str, Any] | None,
+    final_output: str | None, include_final: bool,
+) -> dict[str, Any]:
+    if case["track"] == "structured_output":
+        return score_structured(case, output)
+    if case["track"] == "instruction_faithfulness":
+        return score_instruction(case, output)
+    return _tool_score_from_evidence(
+        case, call, output, final_output, include_final=include_final
+    )
+
+
+def validate_run_metadata(payload: dict[str, Any], *, final_layer: bool) -> None:
+    """Require worker timing metadata before and after parent record binding."""
+    _finite_nonnegative(payload.get("model_load_seconds"), "model_load_seconds")
+    warmup = payload.get("warmup")
+    if not isinstance(warmup, dict) or set(warmup) != {"seconds", "max_tokens"}:
+        raise ValueError("warmup must contain exactly seconds and max_tokens")
+    _finite_nonnegative(warmup["seconds"], "warmup seconds")
+    if type(warmup["max_tokens"]) is not int or warmup["max_tokens"] != 1:
+        raise ValueError("warmup max_tokens must equal 1")
+    if final_layer and not isinstance(payload.get("worker_log"), str):
+        raise ValueError("raw evidence worker_log must be text")
 
 
 def _validate_attempt(attempt: Any, *, case_id: str, index: int) -> None:
@@ -168,7 +232,11 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
         for index, attempt in enumerate(attempts):
             _validate_attempt(attempt, case_id=case_id, index=index)
         phases = [attempt["phase"] for attempt in attempts]
-        if phases[0] != "raw" or phases.count("raw") != 1 or phases.count("retry") > 1 or phases.count("final") > 1:
+        allowed_phases = (
+            ["raw"], ["raw", "retry"], ["raw", "final"],
+            ["raw", "retry", "final"],
+        )
+        if phases not in allowed_phases:
             raise ValueError(f"case {case_id} attempt phases are inconsistent")
         if result.get("attempt_count") != len(attempts) or result.get("retry_count") != phases.count("retry"):
             raise ValueError(f"case {case_id} retry or attempt count is inconsistent")
@@ -186,6 +254,28 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
         final_attempt = next((attempt for attempt in attempts if attempt["phase"] == "final"), None)
         if (final_attempt is None) != (result["final_output"] is None) or (final_attempt is not None and result["final_output"] != final_attempt["output"]):
             raise ValueError(f"case {case_id} final_output does not match its attempt")
+        if final_attempt is not None:
+            if case["track"] != "tool_calling" or not case["must_call"]:
+                raise ValueError(f"case {case_id} final attempt is only valid for required tools")
+            pre_final = _tool_score_from_evidence(
+                case, result["guarded_call"], result["guarded_output"], None,
+                include_final=False,
+            )
+            if not pre_final["call_pass"]:
+                raise ValueError(f"case {case_id} final attempt lacks a correct checked call")
+        raw_include_final = final_attempt is not None and result["retry_count"] == 0
+        expected_raw = _expected_score(
+            case, output=result["raw_output"], call=result["raw_call"],
+            final_output=result["final_output"], include_final=raw_include_final,
+        )
+        expected_guarded = _expected_score(
+            case, output=result["guarded_output"], call=result["guarded_call"],
+            final_output=result["final_output"], include_final=final_attempt is not None,
+        )
+        if not _typed_json_equal(result["raw_score"], expected_raw):
+            raise ValueError(f"case {case_id} raw_score does not match deterministic scoring")
+        if not _typed_json_equal(result["guarded_score"], expected_guarded):
+            raise ValueError(f"case {case_id} guarded_score does not match deterministic scoring")
 
 
 def validate_worker_payload(
@@ -209,6 +299,7 @@ def validate_worker_payload(
         raise ValueError("worker payload source hashes do not match frozen inputs")
     if payload.get("evaluator_commit") != commit:
         raise ValueError("worker payload evaluator commit does not match parent")
+    validate_run_metadata(payload, final_layer=False)
     child_sources = payload.get("source_hashes")
     for name in ("tool_eval_worker.py", "tool_eval_lib.py"):
         if not isinstance(child_sources, dict) or child_sources.get(name) != expected_source_hashes[name]:
@@ -230,6 +321,7 @@ def validate_raw_payload(
     }
     if payload.get("settings") != expected_settings:
         raise ValueError("raw evidence settings do not match the fixed protocol")
+    validate_run_metadata(payload, final_layer=True)
     if payload.get("case_bundle_sha256") != case_hash or payload.get("filler_bundle_sha256") != filler_hash:
         raise ValueError("raw evidence input hashes do not match frozen inputs")
     if payload.get("source_hashes") != expected_source_hashes:
