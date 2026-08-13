@@ -28,6 +28,19 @@ from tool_eval_lib import (  # noqa: E402
     validate_case_bundle,
     wilson_interval,
 )
+from tool_eval_worker import (  # noqa: E402
+    parse_native_tool_call,
+    render_case_prompt,
+    run_case_state_machine,
+)
+from tool_eval import (  # noqa: E402
+    MAX_CASES as WORKER_CASES,
+    MODEL_ID,
+    MODEL_REVISION,
+    public_command as tool_eval_public_command,
+    source_hashes as tool_eval_source_hashes,
+    validate_worker_payload,
+)
 
 
 BUCKETS = (512, 1024, 2048, 4096)
@@ -388,6 +401,149 @@ class HelperTests(unittest.TestCase):
             with self.subTest(output=output):
                 with self.assertRaises(ValueError):
                     parse_tool_eval_payload(output)
+
+
+class WorkerPureContractTests(unittest.TestCase):
+    class FakeTokenizer:
+        def __init__(self):
+            self.parser_inputs: list[tuple[str, list[dict]]] = []
+
+        def apply_chat_template(self, messages, *, tools=None, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            del tools, tokenize, add_generation_prompt, enable_thinking
+            return "|".join(message["content"] for message in messages)
+
+        def encode(self, rendered, **kwargs):
+            del kwargs
+            return list(range(len(rendered)))
+
+        def tool_parser(self, inner, tools):
+            self.parser_inputs.append((inner, tools))
+            return {"name": "get_weather", "arguments": {"location": "Pune"}}
+
+    def test_native_render_padding_and_parser_contracts(self):
+        tokenizer = self.FakeTokenizer()
+        case = tool_case()
+        case["target_tokens"] = 80
+        # The helper deliberately accepts the release buckets only in production;
+        # this tiny fake-tokenizer test sets a test-only target explicitly.
+        rendered = render_case_prompt(
+            tokenizer,
+            case,
+            ["record A", "record B", "record C"],
+            target_tokens=80,
+        )
+        self.assertGreaterEqual(rendered["prompt_tokens"], 80)
+        self.assertLessEqual(rendered["prompt_tokens"], 144)
+        self.assertIn("record", rendered["rendered_prompt"])
+        call = parse_native_tool_call(
+            tokenizer, case["tools"],
+            "<tool_call><function=get_weather><parameter=location>Pune</parameter></function></tool_call>",
+        )
+        self.assertEqual(call["name"], "get_weather")
+        self.assertEqual(len(tokenizer.parser_inputs), 1)
+        self.assertTrue(tokenizer.parser_inputs[0][0].startswith("<function="))
+        for invalid in (
+            "prefix <tool_call><function=get_weather></function></tool_call>",
+            "<tool_call><function=get_weather></function></tool_call> tail",
+            "<tool_call>x</tool_call><tool_call>y</tool_call>",
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    parse_native_tool_call(tokenizer, case["tools"], invalid)
+        with self.assertRaisesRegex(ValueError, "4,160"):
+            render_case_prompt(tokenizer, case, ["x"], target_tokens=4161)
+
+    def test_state_machine_shares_raw_and_retries_once_only_on_failure(self):
+        case = structured_case()
+        responses = iter(["{bad", '{"status":"ready","count":3}'])
+        events: list[str] = []
+        result = run_case_state_machine(
+            case,
+            prompt="prompt",
+            generate=lambda prompt, max_tokens, phase: (events.append(phase) or {"output": next(responses), "phase": phase}),
+            parse_call=lambda output, tools: None,
+            render_tool_result=lambda response, call: "final",
+        )
+        self.assertEqual(events, ["raw", "retry"])
+        self.assertFalse(result["raw_score"]["strict_pass"])
+        self.assertTrue(result["guarded_score"]["strict_pass"])
+        self.assertEqual(result["retry_count"], 1)
+
+        correct = structured_case("structured-correct")
+        events = []
+        result = run_case_state_machine(
+            correct,
+            prompt="prompt",
+            generate=lambda prompt, max_tokens, phase: (events.append(phase) or {"output": '{"status":"ready","count":3}', "phase": phase}),
+            parse_call=lambda output, tools: None,
+            render_tool_result=lambda response, call: "final",
+        )
+        self.assertEqual(events, ["raw"])
+        self.assertEqual(result["retry_count"], 0)
+        self.assertTrue(result["raw_score"]["strict_pass"])
+
+    def test_tool_result_is_exposed_only_after_a_correct_checked_call(self):
+        case = tool_case()
+        events: list[str] = []
+        responses = iter([
+            "<tool_call><function=get_weather><parameter=location>Pune</parameter></function></tool_call>",
+            "The weather is clear.",
+        ])
+        result = run_case_state_machine(
+            case,
+            prompt="prompt",
+            generate=lambda prompt, max_tokens, phase: (events.append(phase) or {"output": next(responses), "phase": phase}),
+            parse_call=lambda output, tools: {"name": "get_weather", "arguments": {"location": "Pune"}},
+            render_tool_result=lambda response, call: "native mocked tool-result prompt",
+        )
+        self.assertEqual(events, ["raw", "final"])
+        self.assertEqual(result["retry_count"], 0)
+        self.assertTrue(result["raw_score"]["strict_pass"])
+        self.assertEqual(result["raw_call"], case["expected_call"])
+        self.assertEqual(result["final_output"], "The weather is clear.")
+
+
+class ParentPayloadTests(unittest.TestCase):
+    def test_parent_rejects_wrong_worker_contract_and_builds_pinned_command(self):
+        cases = valid_bundle()
+        source_hashes = tool_eval_source_hashes()
+        payload = {
+            "schema_version": 1,
+            "settings": {
+                "max_cases": 120, "max_tokens": 256, "max_retries": 1,
+                "memory_limit_gib": 10, "batch_size": 1, "sampling": "greedy", "warmup_runs": 1,
+            },
+            "case_bundle_sha256": "a" * 64,
+            "filler_bundle_sha256": "b" * 64,
+            "evaluator_commit": "c" * 40,
+            "source_hashes": {name: source_hashes[name] for name in ("tool_eval_worker.py", "tool_eval_lib.py")},
+            "cases": [
+                {
+                    "id": case["id"], "track": case["track"], "target_tokens": case["target_tokens"],
+                    "raw_score": {"strict_pass": False}, "guarded_score": {"strict_pass": True},
+                    "retry_count": 1,
+                }
+                for case in cases
+            ],
+        }
+        self.assertEqual(WORKER_CASES, 120)
+        validate_worker_payload(
+            payload, cases=cases, case_hash="a" * 64, filler_hash="b" * 64,
+            commit="c" * 40, expected_source_hashes=source_hashes,
+        )
+        corrupted = json.loads(json.dumps(payload))
+        corrupted["cases"].pop()
+        with self.assertRaisesRegex(ValueError, "120 cases"):
+            validate_worker_payload(
+                corrupted, cases=cases, case_hash="a" * 64, filler_hash="b" * 64,
+                commit="c" * 40, expected_source_hashes=source_hashes,
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            output = EXPERIMENT_DIR / "results" / "raw" / "parent-command-test.json"
+            command = tool_eval_public_command("qwen35-2b-q4", output)
+        self.assertIn(MODEL_ID, command)
+        self.assertIn(MODEL_REVISION, command)
+        self.assertIn("600", command)
 
 
 class CaseBuilderTests(unittest.TestCase):

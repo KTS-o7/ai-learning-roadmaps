@@ -45,6 +45,10 @@ The MLX memory API is a guideline, not a strict operating-system quota. The pare
 
 Follow [the experiment runbook](EXPERIMENT.md). Read [the measured results](RESULTS.md) after the run.
 
+## Capability evaluation
+
+The throughput result is not enough to decide whether this model is useful for structured personal workflows. [The structured-output and mocked-tool evaluation protocol](TOOL-EVALUATION.md) adds a fixed 120-case, serial, safety-guarded assessment without changing the measured throughput conclusions above. Its raw and summary evidence will be published separately after the run.
+
 ## Sources
 
 - [MLX-LM benchmark command and published metrics](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/BENCHMARKS.md)

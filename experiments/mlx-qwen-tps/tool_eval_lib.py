@@ -302,8 +302,19 @@ def _offered_tools(case: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {_tool_function(tool)["name"]: _tool_function(tool) for tool in case["tools"]}
 
 
-def score_tool(case: dict[str, Any], call: dict[str, Any] | None, final_answer: str | None = None) -> dict[str, Any]:
-    """Score a parsed call or no-call decision and its optional final answer."""
+def score_tool(
+    case: dict[str, Any],
+    call: dict[str, Any] | None,
+    final_answer: str | None = None,
+    *,
+    include_final: bool = True,
+) -> dict[str, Any]:
+    """Score a parsed call or no-call decision and its optional final answer.
+
+    The worker uses ``include_final=False`` only while deciding whether a
+    must-call response is safe to expose to its checked-in mock result.  The
+    final answer is then scored in a separate native tool-result turn.
+    """
     result: dict[str, Any] = {
         "call_pass": False,
         "tool_name_pass": False,
@@ -369,7 +380,7 @@ def score_tool(case: dict[str, Any], call: dict[str, Any] | None, final_answer: 
         return result
     result["arguments_pass"] = True
     result["call_pass"] = True
-    if result["final_pass"]:
+    if include_final and result["final_pass"]:
         final = score_instruction(final_checks, final_answer or "")
         result["final_pass"] = final["strict_pass"]
         if not result["final_pass"]:
@@ -433,6 +444,62 @@ def _pass_summary(cases: list[dict[str, Any]], key: str) -> dict[str, Any]:
     return {"passed": passed, "total": total, "percent": passed * 100 / total, "wilson_95": [low, high]}
 
 
+def _rate(passed: int, total: int) -> dict[str, Any]:
+    low, high = wilson_interval(passed, total)
+    return {
+        "passed": passed,
+        "total": total,
+        "percent": passed * 100 / total,
+        "wilson_95": [low, high],
+    }
+
+
+def _score_metric_summary(cases: list[dict[str, Any]], score_name: str) -> dict[str, Any]:
+    """Summarise deterministic booleans and atomic instruction/tool checks."""
+    totals: Counter[str] = Counter()
+    passed: Counter[str] = Counter()
+    argument_passed = 0
+    argument_total = 0
+    for case in cases:
+        score = case[score_name]
+        for key, value in score.items():
+            if type(value) is bool:
+                totals[key] += 1
+                passed[key] += int(value)
+        checks = score.get("checks")
+        if isinstance(checks, dict):
+            for name, value in checks.items():
+                if type(value) is bool:
+                    totals[f"instruction_{name}"] += 1
+                    passed[f"instruction_{name}"] += int(value)
+        fields = score.get("argument_fields")
+        if isinstance(fields, dict) and type(fields.get("passed")) is int and type(fields.get("total")) is int:
+            argument_passed += fields["passed"]
+            argument_total += fields["total"]
+    result = {name: _rate(passed[name], totals[name]) for name in sorted(totals)}
+    if argument_total:
+        result["tool_argument_fields"] = _rate(argument_passed, argument_total)
+    return result
+
+
+def _attempt_metric_summary(cases: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Describe every finite per-attempt runtime and MLX memory field."""
+    values: defaultdict[str, list[float]] = defaultdict(list)
+    for case in cases:
+        attempts = case.get("attempts", [])
+        if not isinstance(attempts, list):
+            raise ValueError("evaluation attempts must be a list")
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                raise ValueError("evaluation attempt must be an object")
+            for name, value in attempt.items():
+                if type(value) in (int, float) and math.isfinite(value):
+                    values[name].append(float(value))
+                elif value is not None and name.endswith(("_seconds", "_tps", "_tokens", "_bytes", "_characters")):
+                    raise ValueError(f"attempt metric {name!r} must be finite numeric or null")
+    return {name: describe(metric_values) for name, metric_values in sorted(values.items())}
+
+
 def summarize_evaluation(payload: dict[str, Any]) -> dict[str, Any]:
     """Summarise raw and guarded strict scores without changing case evidence."""
     if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
@@ -456,7 +523,7 @@ def summarize_evaluation(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"evaluation {score_name} requires boolean strict_pass")
         if "elapsed_seconds" in case and (type(case["elapsed_seconds"]) not in (int, float) or not math.isfinite(case["elapsed_seconds"])):
             raise ValueError("elapsed_seconds must be finite numeric")
-    result: dict[str, Any] = {"overall": {}, "by_track": {}}
+    result: dict[str, Any] = {"overall": {}, "by_track": {}, "by_target_tokens": {}, "attempt_metrics": {}}
     raw = _pass_summary(cases, "raw_score")
     guarded = _pass_summary(cases, "guarded_score")
     result["overall"] = {
@@ -466,7 +533,23 @@ def summarize_evaluation(payload: dict[str, Any]) -> dict[str, Any]:
     }
     for track in sorted({case.get("track") for case in cases}):
         selected = [case for case in cases if case.get("track") == track]
-        result["by_track"][track] = {"raw": _pass_summary(selected, "raw_score"), "guarded": _pass_summary(selected, "guarded_score")}
+        result["by_track"][track] = {
+            "raw": _pass_summary(selected, "raw_score"),
+            "guarded": _pass_summary(selected, "guarded_score"),
+            "raw_metrics": _score_metric_summary(selected, "raw_score"),
+            "guarded_metrics": _score_metric_summary(selected, "guarded_score"),
+        }
+    targets = {case.get("target_tokens") for case in cases}
+    if targets != {None}:
+        if not all(type(target) is int and target in TARGET_TOKENS for target in targets):
+            raise ValueError("evaluation target_tokens are not recognised")
+        for target in sorted(targets):
+            selected = [case for case in cases if case.get("target_tokens") == target]
+            result["by_target_tokens"][str(target)] = {
+                "raw": _pass_summary(selected, "raw_score"),
+                "guarded": _pass_summary(selected, "guarded_score"),
+            }
+    result["attempt_metrics"] = _attempt_metric_summary(cases)
     elapsed = [case["elapsed_seconds"] for case in cases if isinstance(case.get("elapsed_seconds"), (int, float))]
     if elapsed:
         result["elapsed_seconds"] = describe(elapsed)
@@ -497,10 +580,20 @@ def load_cases(path: Path) -> list[dict[str, Any]]:
 
 def extract_tool_envelope(output: str) -> str:
     """Extract exactly one complete native tool-call envelope."""
-    match = re.fullmatch(r"<tool_call>([^<]*)</tool_call>", output, flags=re.DOTALL)
-    if not match:
+    start = "<tool_call>"
+    end = "</tool_call>"
+    if (
+        not isinstance(output, str)
+        or output.count(start) != 1
+        or output.count(end) != 1
+        or not output.startswith(start)
+        or not output.endswith(end)
+    ):
         raise ValueError("response must contain exactly one tool-call envelope")
-    return match.group(1)
+    inner = output[len(start) : -len(end)]
+    if not inner:
+        raise ValueError("tool-call envelope cannot be empty")
+    return inner
 
 
 def parse_tool_eval_payload(output: str) -> dict[str, Any]:
