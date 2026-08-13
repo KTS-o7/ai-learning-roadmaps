@@ -1,0 +1,12 @@
+[
+  {"archive": "synthetic reference", "entry": "aster index", "facts": ["tone: lilac", "measure: 17", "group: cedar"]},
+  {"archive": "synthetic reference", "entry": "basalt index", "facts": ["tone: ochre", "measure: 23", "group: elm"]},
+  {"archive": "synthetic reference", "entry": "cinder index", "facts": ["tone: teal", "measure: 31", "group: fir"]},
+  {"archive": "synthetic reference", "entry": "dune index", "facts": ["tone: coral", "measure: 41", "group: ash"]},
+  {"archive": "synthetic reference", "entry": "ember index", "facts": ["tone: indigo", "measure: 53", "group: yew"]},
+  {"archive": "synthetic reference", "entry": "fable index", "facts": ["tone: umber", "measure: 67", "group: oak"]},
+  {"archive": "synthetic reference", "entry": "grove index", "facts": ["tone: cyan", "measure: 71", "group: pine"]},
+  {"archive": "synthetic reference", "entry": "harbor index", "facts": ["tone: magenta", "measure: 83", "group: birch"]},
+  {"archive": "synthetic reference", "entry": "island index", "facts": ["tone: sienna", "measure: 97", "group: maple"]},
+  {"archive": "synthetic reference", "entry": "juniper index", "facts": ["tone: violet", "measure: 101", "group: larch"]}
+]
