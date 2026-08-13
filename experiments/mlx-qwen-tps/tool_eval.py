@@ -219,15 +219,9 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
                     extract_tool_envelope(output)
                 except ValueError as error:
                     raise ValueError(f"case {case_id} {call_name} requires one exact tool-call envelope") from error
-            elif "<tool_call" in output:
-                try:
-                    extract_tool_envelope(output)
-                except ValueError:
-                    # Malformed markup remains reproducibly scored as the
-                    # worker's explicit tool_envelope validation failure.
-                    pass
-                else:
-                    raise ValueError(f"case {case_id} exact tool-call envelope requires {call_name}")
+            # A null call with markup is allowed here: the native inner parser
+            # can reject an otherwise exact outer envelope.  The deterministic
+            # score reconstruction below then requires tool_envelope failure.
         for score_name in ("raw_score", "guarded_score"):
             score = result.get(score_name)
             if not isinstance(score, dict) or type(score.get("strict_pass")) is not bool:

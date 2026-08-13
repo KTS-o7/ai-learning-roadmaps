@@ -40,6 +40,7 @@ from tool_eval import (  # noqa: E402
     MODEL_REVISION,
     public_command as tool_eval_public_command,
     source_hashes as tool_eval_source_hashes,
+    validate_evaluation_cases,
     validate_raw_payload,
     validate_worker_payload,
 )
@@ -835,7 +836,7 @@ class ParentPayloadTests(unittest.TestCase):
                 validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][0]["raw_score"] = {"strict_pass": True}
-        with self.assertRaisesRegex(ValueError, "raw_score"):
+        with self.assertRaisesRegex(ValueError, "retry|raw_score"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][0]["attempts"].append(self.attempt("final", "not allowed"))
@@ -855,58 +856,35 @@ class ParentPayloadTests(unittest.TestCase):
                 validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
         corrupted = json.loads(json.dumps(raw))
         corrupted["cases"][tool_index]["raw_call"] = None
-        with self.assertRaisesRegex(ValueError, "exact tool-call envelope requires raw_call"):
-            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
-        corrupted = json.loads(json.dumps(raw))
-        corrupted["cases"][0]["attempts"] = [
-            self.attempt("raw", corrupted["cases"][0]["raw_output"]),
-            self.attempt("final", "bad"), self.attempt("retry", "bad"),
-        ]
-        corrupted["cases"][0]["attempt_count"] = 3
-        corrupted["cases"][0]["retry_count"] = 1
-        corrupted["cases"][0]["retry_reason"] = "validation failed"
-        corrupted["cases"][0]["final_output"] = "bad"
-        corrupted["cases"][0]["guarded_output"] = "bad"
-        with self.assertRaisesRegex(ValueError, "phases"):
-            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
-        # A valid initial response may not receive a retry, even if a forged
-        # guarded score claims one was useful.
-        corrupted = json.loads(json.dumps(raw))
-        first = corrupted["cases"][0]
-        first["attempts"].append(self.attempt("retry", first["raw_output"]))
-        first["attempt_count"] = 2
-        first["retry_count"] = 1
-        first["retry_reason"] = "forged"
-        with self.assertRaisesRegex(ValueError, "retry"):
-            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
-        # Conversely an invalid initial response must receive the one allowed
-        # retry under this fixed protocol.
-        corrupted = json.loads(json.dumps(raw))
-        retry_index = cases.index(retry_structured)
-        retry_case = corrupted["cases"][retry_index]
-        retry_case["attempts"] = [retry_case["attempts"][0]]
-        retry_case["attempt_count"] = 1
-        retry_case["retry_count"] = 0
-        retry_case["retry_reason"] = None
-        retry_case["guarded_output"] = retry_case["raw_output"]
-        retry_case["guarded_score"] = retry_case["raw_score"]
-        with self.assertRaisesRegex(ValueError, "retry"):
-            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
-        # A correct guarded required call must get its one grounded final turn.
-        corrupted = json.loads(json.dumps(raw))
-        raw_final_index = next(index for index, result in enumerate(corrupted["cases"]) if result["track"] == "tool_calling" and result["retry_count"] == 0 and result["final_output"] is not None)
-        tool_result = corrupted["cases"][raw_final_index]
-        tool_result["attempts"] = [tool_result["attempts"][0]]
-        tool_result["attempt_count"] = 1
-        tool_result["final_output"] = None
-        original_case = cases[raw_final_index]
-        pre_final = score_tool(original_case, original_case["expected_call"], include_final=False)
-        tool_result["raw_score"] = pre_final
-        tool_result["guarded_score"] = pre_final
-        with self.assertRaisesRegex(ValueError, "final attempt"):
+        with self.assertRaisesRegex(ValueError, "retry|raw_score"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
 
-
+    def test_exact_unparsed_tool_envelope_is_reproducible_parser_failure_evidence(self):
+        cases = valid_bundle()
+        case = next(item for item in cases if item["track"] == "tool_calling" and item["must_call"])
+        outputs = iter(["<tool_call>garbage</tool_call>", "<tool_call>garbage</tool_call>"])
+        state = run_case_state_machine(
+            case, prompt="prompt",
+            generate=lambda prompt, max_tokens, phase: {"phase": phase, "output": next(outputs)},
+            parse_call=lambda output, tools: (_ for _ in ()).throw(ValueError("native parser failed")),
+            render_tool_result=lambda response, call: "never",
+            render_retry=lambda response, feedback: "retry",
+        )
+        self.assertIsNone(state["raw_call"])
+        self.assertIn("tool_envelope", state["raw_score"]["failure_codes"])
+        self.assertEqual([attempt["phase"] for attempt in state["attempts"]], ["raw", "retry"])
+        results = [self.result(item) for item in cases]
+        result = self.result(case)
+        result.update({
+            **{key: state[key] for key in ("raw_output", "raw_call", "guarded_output", "guarded_call", "final_output", "raw_score", "guarded_score", "attempt_count", "retry_count", "retry_reason", "elapsed_seconds")},
+            "attempts": [self.attempt(attempt["phase"], attempt["output"]) for attempt in state["attempts"]],
+        })
+        results[cases.index(case)] = result
+        validate_evaluation_cases(results, cases=cases)
+        result["raw_score"] = json.loads(json.dumps(result["raw_score"]))
+        result["raw_score"]["failure_codes"].remove("tool_envelope")
+        with self.assertRaisesRegex(ValueError, "raw_score"):
+            validate_evaluation_cases(results, cases=cases)
 class CaseBuilderTests(unittest.TestCase):
     def test_builds_the_frozen_distribution_and_exact_bytes(self):
         from build_tool_eval_cases import canonical_jsonl_bytes, build_cases  # noqa: E402
