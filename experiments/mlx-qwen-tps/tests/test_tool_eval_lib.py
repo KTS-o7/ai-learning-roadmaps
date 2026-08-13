@@ -796,8 +796,24 @@ class ParentPayloadTests(unittest.TestCase):
         results = [self.result(case) for case in cases]
         retry_structured = next(case for case in cases if case["track"] == "structured_output" and case["id"] != cases[0]["id"])
         retry_tool = next(case for case in cases if case["track"] == "tool_calling" and case["must_call"])
+        wrong_after_retry_tool = next(case for case in cases if case["track"] == "tool_calling" and case["must_call"] and case["id"] != retry_tool["id"])
         results[cases.index(retry_structured)] = self.retry_result(retry_structured)
         results[cases.index(retry_tool)] = self.retry_result(retry_tool)
+        other_tool = next(tool["function"] for tool in wrong_after_retry_tool["tools"] if tool["function"]["name"] != wrong_after_retry_tool["expected_call"]["name"])
+        wrong_call = {"name": other_tool["name"], "arguments": {}}
+        wrong_result = self.result(wrong_after_retry_tool)
+        wrong_raw_output = "not a tool call"
+        wrong_guarded_output = "<tool_call><function=wrong></function></tool_call>"
+        wrong_result.update({
+            "raw_output": wrong_raw_output, "raw_call": None,
+            "guarded_output": wrong_guarded_output, "guarded_call": wrong_call,
+            "final_output": None,
+            "raw_score": score_tool(wrong_after_retry_tool, None, include_final=False),
+            "guarded_score": score_tool(wrong_after_retry_tool, wrong_call, include_final=False),
+            "attempts": [self.attempt("raw", wrong_raw_output), self.attempt("retry", wrong_guarded_output)],
+            "attempt_count": 2, "retry_count": 1, "retry_reason": "validation failed",
+        })
+        results[cases.index(wrong_after_retry_tool)] = wrong_result
         raw = {
             "schema_version": 1,
             "settings": {"max_cases": 120, "max_tokens": 256, "max_retries": 1, "memory_limit_gib": 10, "batch_size": 1, "sampling": "greedy", "warmup_runs": 1},
@@ -838,6 +854,42 @@ class ParentPayloadTests(unittest.TestCase):
         corrupted["cases"][0]["final_output"] = "bad"
         corrupted["cases"][0]["guarded_output"] = "bad"
         with self.assertRaisesRegex(ValueError, "phases"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        # A valid initial response may not receive a retry, even if a forged
+        # guarded score claims one was useful.
+        corrupted = json.loads(json.dumps(raw))
+        first = corrupted["cases"][0]
+        first["attempts"].append(self.attempt("retry", first["raw_output"]))
+        first["attempt_count"] = 2
+        first["retry_count"] = 1
+        first["retry_reason"] = "forged"
+        with self.assertRaisesRegex(ValueError, "retry"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        # Conversely an invalid initial response must receive the one allowed
+        # retry under this fixed protocol.
+        corrupted = json.loads(json.dumps(raw))
+        retry_index = cases.index(retry_structured)
+        retry_case = corrupted["cases"][retry_index]
+        retry_case["attempts"] = [retry_case["attempts"][0]]
+        retry_case["attempt_count"] = 1
+        retry_case["retry_count"] = 0
+        retry_case["retry_reason"] = None
+        retry_case["guarded_output"] = retry_case["raw_output"]
+        retry_case["guarded_score"] = retry_case["raw_score"]
+        with self.assertRaisesRegex(ValueError, "retry"):
+            validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
+        # A correct guarded required call must get its one grounded final turn.
+        corrupted = json.loads(json.dumps(raw))
+        raw_final_index = next(index for index, result in enumerate(corrupted["cases"]) if result["track"] == "tool_calling" and result["retry_count"] == 0 and result["final_output"] is not None)
+        tool_result = corrupted["cases"][raw_final_index]
+        tool_result["attempts"] = [tool_result["attempts"][0]]
+        tool_result["attempt_count"] = 1
+        tool_result["final_output"] = None
+        original_case = cases[raw_final_index]
+        pre_final = score_tool(original_case, original_case["expected_call"], include_final=False)
+        tool_result["raw_score"] = pre_final
+        tool_result["guarded_score"] = pre_final
+        with self.assertRaisesRegex(ValueError, "final attempt"):
             validate_raw_payload(corrupted, cases=cases, case_hash="b" * 64, filler_hash="c" * 64, expected_source_hashes=sources)
 
 

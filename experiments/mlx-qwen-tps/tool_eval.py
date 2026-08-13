@@ -254,14 +254,31 @@ def validate_evaluation_cases(results: Any, *, cases: list[dict[str, Any]]) -> N
         final_attempt = next((attempt for attempt in attempts if attempt["phase"] == "final"), None)
         if (final_attempt is None) != (result["final_output"] is None) or (final_attempt is not None and result["final_output"] != final_attempt["output"]):
             raise ValueError(f"case {case_id} final_output does not match its attempt")
+        # Retry is governed by the initial response before any grounded final
+        # turn.  Stored raw_score can include that final answer for a correct
+        # must-call workflow, so it is deliberately not used as the signal.
+        raw_pre_final = _expected_score(
+            case, output=result["raw_output"], call=result["raw_call"],
+            final_output=None, include_final=False,
+        )
+        expected_retry = not raw_pre_final["strict_pass"]
+        if result["retry_count"] != int(expected_retry):
+            raise ValueError(f"case {case_id} retry does not match its raw pre-final score")
+        guarded_pre_final = _expected_score(
+            case, output=result["guarded_output"], call=result["guarded_call"],
+            final_output=None, include_final=False,
+        )
+        expected_final = (
+            case["track"] == "tool_calling"
+            and case["must_call"]
+            and guarded_pre_final["call_pass"]
+        )
+        if (final_attempt is not None) != expected_final:
+            raise ValueError(f"case {case_id} final attempt does not match its guarded call")
         if final_attempt is not None:
             if case["track"] != "tool_calling" or not case["must_call"]:
                 raise ValueError(f"case {case_id} final attempt is only valid for required tools")
-            pre_final = _tool_score_from_evidence(
-                case, result["guarded_call"], result["guarded_output"], None,
-                include_final=False,
-            )
-            if not pre_final["call_pass"]:
+            if not guarded_pre_final["call_pass"]:
                 raise ValueError(f"case {case_id} final attempt lacks a correct checked call")
         raw_include_final = final_attempt is not None and result["retry_count"] == 0
         expected_raw = _expected_score(
